@@ -49,8 +49,7 @@ const securityMiddleware = async (req: Request, res: Response, next: NextFunctio
 
         if (decision.isDenied() && decision.reason.isBot()) {
 
-            return res.status(403).json({ error: 'Forbidden', message: 'Automatded request are not allowed' });
-
+            return res.status(403).json({ error: 'Forbidden', message: 'Automated requests are not allowed' });
         }
         if (decision.isDenied() && decision.reason.isShield()) {
 
@@ -68,7 +67,7 @@ const securityMiddleware = async (req: Request, res: Response, next: NextFunctio
     } catch (e) {
         console.error('Arcjet middleware error: ', e);
 
-        res.status(500).json({ error: "Internal error", message: "Somthing went wrong with security middleware" })
+        return res.status(500).json({ error: "Internal error", message: "Somthing went wrong with security middleware" })
 
 
     }

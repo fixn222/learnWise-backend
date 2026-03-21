@@ -7,10 +7,9 @@ const app = express();
 const PORT = 8000
 
 app.use(express.json());
-app.use(securityMiddleware);
 
 if (!process.env.FRONTEND_URL) {
-
+    
     throw new Error('FRONTEND_URL is not set in the .env file');
     
 }
@@ -20,6 +19,9 @@ app.use(cors({
     methods : ['GET' , 'POST' , 'PUT' , 'DELETE'],
     credentials : true ,
 }))
+
+app.use(securityMiddleware);
+
 
 app.use( '/api/subjects' ,subjectRouter)
 
