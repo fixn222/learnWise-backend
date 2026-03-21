@@ -1,11 +1,13 @@
 import express from 'express';
 import subjectRouter from './routes/subjects.route';
 import cors from 'cors';
+import securityMiddleware from './middleware/security';
 
 const app = express();
 const PORT = 8000
 
 app.use(express.json());
+app.use(securityMiddleware);
 
 if (!process.env.FRONTEND_URL) {
 
