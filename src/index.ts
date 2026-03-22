@@ -4,6 +4,10 @@ import cors from 'cors';
 import securityMiddleware from './middleware/security';
 import { toNodeHandler } from "better-auth/node";
 import { auth } from './lib/auth';
+import usersRouter from './routes/users.route'
+import classesRouter from './routes/classes.route'
+// import AgentAPI from 'apminsight';
+// AgentAPI.config();
 
 const app = express();
 const PORT = 8000
@@ -28,6 +32,8 @@ app.use(securityMiddleware);
 
 
 app.use( '/api/subjects' ,subjectRouter)
+app.use( '/api/users' ,usersRouter)
+app.use( '/api/classes' ,classesRouter)
 
 
 
