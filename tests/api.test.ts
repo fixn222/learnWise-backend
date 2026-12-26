@@ -16,6 +16,8 @@ Object.assign(process.env, {
     FRONTEND_URL: ORIGIN,
     BETTER_AUTH_SECRET: 'test-secret-test-secret-test-secret',
     BETTER_AUTH_URL: 'http://localhost:8000',
+    // Never send real email from tests.
+    RESEND_API_KEY: '',
     SMTP_URL: '',
 });
 

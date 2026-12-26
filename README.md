@@ -10,7 +10,14 @@ Express 5, Drizzle ORM (Postgres), Better Auth and Arcjet.
 4. `npm run db:seed` (optional) adds demo data and accounts. It refuses to run in production.
 5. `npm run dev`
 
-Without `SMTP_URL`, verification and password-reset links are printed in the terminal.
+## Email
+
+Verification and password-reset emails are sent with Resend (`RESEND_API_KEY`) or any
+SMTP provider (`SMTP_URL`); see `.env.example`. With neither, links are printed in the terminal.
+
+Check your setup with:
+
+    npm run email:test -- you@example.com
 
 ## Roles
 
