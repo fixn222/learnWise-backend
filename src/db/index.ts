@@ -1,13 +1,11 @@
-import 'dotenv/config';
-import { drizzle } from 'drizzle-orm/neon-http';
-import { neon } from '@neondatabase/serverless';
+import { drizzle } from 'drizzle-orm/node-postgres';
+import { Pool } from 'pg';
+import { env } from '../config/env';
 
-if (!process.env.DATABASE_URL) {
-  throw new Error('DATABASE_URL is not defined');
-}
+// A regular connection pool, because the Neon HTTP driver can't run interactive transactions.
+export const pool = new Pool({ connectionString: env.DATABASE_URL, max: 10 });
 
-const sql = neon(process.env.DATABASE_URL);
-export const db = drizzle(sql);
+// Neon closes idle connections; without a listener that would crash the process.
+pool.on('error', (e) => console.error('Idle database connection error:', e.message));
 
-// Export pool as undefined for Serverless to avoid errors in index.ts
-export const pool = undefined;
+export const db = drizzle(pool);

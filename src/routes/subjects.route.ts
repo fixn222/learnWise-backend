@@ -1,74 +1,41 @@
-import { and, desc, eq, getTableColumns, ilike, or, sql, count, asc } from "drizzle-orm";
+import { and, count, desc, eq, getTableColumns, ilike, or } from "drizzle-orm";
 import express from "express";
 import { departments, subjects } from "../db/schema";
 import { db } from "../db";
-// import { count } from "node:console";
+import { contains, paginate, paginationSchema, searchSchema } from "../lib/http";
 
 const router = express.Router();
 
+const listQuery = paginationSchema.extend({ search: searchSchema, department: searchSchema });
+
 router.get("/", async (req, res) => {
-  try {
-    const { search, department, page = 1, limit = 10 } = req.query;
+  const { page, limit, search, department } = listQuery.parse(req.query);
 
-    const currentPage = Math.max(1,parseInt(String(page) , 10) || 1);
-    const limitPerPage = Math.min(Math.max(1 , parseInt(String(limit) ,10) || 10), 100);
-    const offset = (currentPage - 1) * limitPerPage;
+  const where = and(
+    search
+      ? or(ilike(subjects.name, contains(search)), ilike(subjects.code, contains(search)))
+      : undefined,
+    department ? ilike(departments.name, contains(department)) : undefined
+  );
 
-    const filterConditions = [];
-
-    if (search) {
-      filterConditions.push(
-        or(
-          ilike(subjects.name, `%${search}%`),
-          ilike(subjects.code, `%${search}%`)
-        )
-      );
-    }
-
-    if (department) {
-      filterConditions.push(ilike(departments.name, `%${department}%`));
-    }
-
-    const whereClause =
-      filterConditions.length > 0 ? and(...filterConditions) : undefined;
-
-    // Count query MUST include the join
-    const countResult = await db
-      .select({ count: sql<number>`count(*)` })
+  const [totals, data] = await Promise.all([
+    // The count needs the join too, because the filter can use the department name
+    db
+      .select({ total: count() })
       .from(subjects)
       .leftJoin(departments, eq(subjects.departmentId, departments.id))
-      .where(whereClause);
-
-    const totalCount = countResult[0]?.count ?? 0;
-
-    // Data query
-    const subjectsList = await db
-      .select({
-        ...getTableColumns(subjects),
-        department: {
-          ...getTableColumns(departments),
-        },
-      })
+      .where(where),
+    db
+      .select({ ...getTableColumns(subjects), department: getTableColumns(departments) })
       .from(subjects)
       .leftJoin(departments, eq(subjects.departmentId, departments.id))
-      .where(whereClause)
-      .orderBy(desc(subjects.createdAt))
-      .limit(limitPerPage)
-      .offset(offset);
+      .where(where)
+      .orderBy(desc(subjects.createdAt), desc(subjects.id))
+      .limit(limit)
+      .offset((page - 1) * limit),
+  ]);
 
-    res.status(200).json({
-      data: subjectsList,
-      pagination: {
-        page: currentPage,
-        limit: limitPerPage,
-        total: totalCount,
-        totalPages: Math.ceil(totalCount / limitPerPage),
-      },
-    });
-  } catch (error) {
-    console.error("GET /subjects error:", error);
-    res.status(500).json({ error: "Failed to fetch subjects" });
-  }
+  res.json({ data, pagination: paginate(page, limit, totals[0]?.total ?? 0) });
 });
 
 export default router;
