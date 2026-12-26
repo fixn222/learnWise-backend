@@ -143,3 +143,5 @@ node_modules/
 vite.config.js.timestamp-*
 vite.config.ts.timestamp-*
 .vite/
+# APM license key
+apminsightnode.json

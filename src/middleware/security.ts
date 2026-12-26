@@ -1,79 +1,31 @@
-import { Request, Response, NextFunction } from "express";
-import aj from '../config/arcjet'
-import { slidingWindow, ArcjetNodeRequest } from "@arcjet/node";
-import { Socket } from "node:dgram";
-const securityMiddleware = async (req: Request, res: Response, next: NextFunction) => {
+import type { Request, Response, NextFunction } from "express";
+import { env } from "../config/env";
+import { guestClient, userClients } from "../config/arcjet";
+import { HttpError } from "../lib/http";
 
-    if (process.env.NODE_ENV === 'test') return next();
+const securityMiddleware = async (req: Request, _res: Response, next: NextFunction) => {
+    if (env.isTest) return next();
 
+    let decision;
     try {
-
-        const role: RateLimitRole = req.user?.role ?? 'guest';
-
-        let limit: number;
-        let message: string;
-
-        switch (role) {
-            case "admin":
-                limit = 20;
-                message = 'Admin request limit exceeded (20 per minute ). Slow down.';
-                break;
-
-            case "teacher":
-            case "student":
-                limit = 10;
-                message = 'User request limit exceeded (10 per minute ). Please wait.';
-                break;
-
-            default:
-                limit = 5;
-                message = 'Guest request limit exceeded. Please Sign Up.';
-        }
-
-        const client = aj.withRule(
-            slidingWindow({
-                mode: 'LIVE',
-                interval: "1m",
-                max: limit
-            })
-        )
-        const arcjetReq: ArcjetNodeRequest = {
-            headers: req.headers,
-            method: req.method,
-            url: req.originalUrl ?? req.url,
-            socket: { remoteAddress: req.socket.remoteAddress ?? req.ip ?? '0.0.0.0' }
-
-        }
-
-        const decision = await client.protect(arcjetReq);
-
-        if (decision.isDenied() && decision.reason.isBot()) {
-
-            return res.status(403).json({ error: 'Forbidden', message: 'Automated requests are not allowed' });
-        }
-        if (decision.isDenied() && decision.reason.isShield()) {
-
-            return res.status(403).json({ error: 'Forbidden', message: 'Request blocked by security policy' });
-
-        }
-        if (decision.isDenied() && decision.reason.isRateLimit()) {
-
-            return res.status(403).json({ error: 'Forbidden', message });
-
-        }
-
-        next();
-
+        decision = req.user
+            ? await userClients[req.user.role].protect(req, { userId: req.user.id })
+            : await guestClient.protect(req);
     } catch (e) {
-        console.error('Arcjet middleware error: ', e);
-
-        return res.status(500).json({ error: "Internal error", message: "Somthing went wrong with security middleware" })
-
-
+        // An Arcjet outage shouldn't take the site down: permissions are enforced separately.
+        console.error('Arcjet middleware error:', e);
+        return next();
     }
 
+    if (decision.isDenied()) {
+        if (decision.reason.isRateLimit()) {
+            throw new HttpError(429, 'Too many requests. Please wait a minute and try again.');
+        }
+        if (decision.reason.isBot()) throw new HttpError(403, 'Automated requests are not allowed.');
+        throw new HttpError(403, 'Request blocked by security policy.');
+    }
 
-
-}
+    next();
+};
 
 export default securityMiddleware;

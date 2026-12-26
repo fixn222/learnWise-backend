@@ -1,3 +1,3 @@
-type userRoles = 'admin' | 'teacher' |'student';
+type UserRole = 'admin' | 'teacher' | 'student';
 
-type RateLimitRole = userRoles | "guest";
+type RateLimitRole = UserRole | "guest";

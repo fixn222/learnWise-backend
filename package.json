@@ -4,12 +4,16 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1",
+    "test": "tsx --test tests/*.test.ts",
     "start": "tsx  src/index.ts",
     "dev": "nodemon --exec tsx src/index.ts",
     "build": "tsc",
     "db:generate": "drizzle-kit generate",
-    "db:migrate": "drizzle-kit migrate"
+    "db:migrate": "drizzle-kit migrate",
+    "db:seed": "tsx src/scripts/seed.ts",
+    "user:role": "tsx src/scripts/set-role.ts",
+    "typecheck": "tsc --noEmit",
+    "email:test": "tsx src/scripts/test-email.ts"
   },
   "keywords": [],
   "author": "",
@@ -18,20 +22,23 @@
   "dependencies": {
     "@arcjet/inspect": "^1.3.0",
     "@arcjet/node": "^1.3.0",
-    "@neondatabase/serverless": "^1.0.2",
     "@types/express": "^5.0.6",
     "@types/node": "^25.5.0",
-    "apminsight": "^5.3.1",
-    "better-auth": "^1.5.5",
+    "better-auth": "^1.7.32",
     "cors": "^2.8.6",
     "dotenv": "^17.3.1",
-    "drizzle-orm": "^0.45.1",
+    "drizzle-orm": "^0.45.4",
     "express": "^5.2.1",
+    "nodemailer": "^11.4.0",
     "nodemon": "^3.1.14",
-    "tsx": "^4.21.0"
+    "pg": "^8.23.1",
+    "tsx": "^4.21.0",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/cors": "^2.8.19",
+    "@types/nodemailer": "^8.0.2",
+    "@types/pg": "^8.23.1",
     "drizzle-kit": "^0.31.10",
     "ts-node": "^10.9.2",
     "typescript": "^5.9.3"
