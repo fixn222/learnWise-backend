@@ -25,7 +25,7 @@ Everyone signs up as a student. To make the first admin, sign up in the app, the
 
     npm run user:role -- you@example.com admin
 
-After that, admins change roles with `PATCH /api/users/:id` and `{ "role": "teacher" }`.
+After that, admins invite people and change roles on the Users page.
 
 ## API
 
@@ -35,9 +35,16 @@ Errors are always `{ error, message, details? }`.
 |---|---|
 | `GET /api/health` | anyone |
 | `/api/auth/*` | anyone (Better Auth) |
-| `GET /api/subjects` | signed in |
-| `POST /api/classes` | admin, teacher |
-| `GET /api/users`, `PATCH /api/users/:id` | admin |
+| `GET /api/departments`, `GET /api/subjects` (and `/:id`) | signed in |
+| `POST`, `PATCH`, `DELETE` on departments and subjects | admin |
+| `GET /api/classes` (and `/:id`) | admins see all, teachers their own, students the ones they joined |
+| `POST /api/classes`, `PATCH /api/classes/:id` | admin, or the class's teacher |
+| `DELETE /api/classes/:id` | admin |
+| `POST /api/classes/join` with `{ inviteCode }` | student |
+| `POST /api/classes/:id/invite-code` (replace the code) | admin, or the class's teacher |
+| `GET /api/classes/:id/students` | admin, or the class's teacher |
+| `DELETE /api/classes/:id/students/:studentId` | admin, the class's teacher, or that student |
+| `/api/users` (list, invite, edit, delete) | admin |
 
 ## Tests
 

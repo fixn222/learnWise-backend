@@ -1,5 +1,6 @@
 import { betterAuth } from "better-auth";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
+import { eq } from "drizzle-orm";
 import { env } from "../config/env";
 import { db } from "../db";
 import * as schema from "../db/schema/auth";
@@ -17,7 +18,23 @@ export const auth = betterAuth({
         enabled: true,
         requireEmailVerification: true,
         revokeSessionsOnPasswordReset: true,
+        // The link was emailed to them, so using it proves they own the address.
+        onPasswordReset: async ({ user }) => {
+            await db.update(schema.user).set({ emailVerified: true }).where(eq(schema.user.id, user.id));
+        },
         sendResetPassword: async ({ user, url }) => {
+            // People invited by an admin have no password yet.
+            if (!(await db.$count(schema.account, eq(schema.account.userId, user.id)))) {
+                sendInBackground({
+                    to: user.email,
+                    subject: 'You\'re invited to LearnWise',
+                    intro: `Hi ${user.name}, an account has been created for you. Choose a password to get started. The link expires in one hour; after that, use "Forgot password" on the sign-in page to get a new one.`,
+                    action: 'Choose a password',
+                    url,
+                });
+                return;
+            }
+
             sendInBackground({
                 to: user.email,
                 subject: 'Reset your LearnWise password',

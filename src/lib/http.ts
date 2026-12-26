@@ -29,3 +29,10 @@ export const pgErrorCode = (e: unknown): string | undefined => {
     const cause = e instanceof Error && e.cause ? e.cause : e;
     return (cause as { code?: string } | undefined)?.code;
 };
+
+/** Parses a numeric :id, treating anything else as not found. */
+export const parseId = (value: unknown): number => {
+    const parsed = z.coerce.number().int().positive().max(2_147_483_647).safeParse(value);
+    if (!parsed.success) throw new HttpError(404, 'Not found.');
+    return parsed.data;
+};

@@ -6,6 +6,7 @@ import { auth } from './lib/auth';
 import { loadUser, requireRole } from './middleware/auth';
 import { errorHandler, notFound } from './middleware/errors';
 import securityMiddleware from './middleware/security';
+import departmentsRouter from './routes/departments.route';
 import subjectRouter from './routes/subjects.route';
 import usersRouter from './routes/users.route';
 import classesRouter from './routes/classes.route';
@@ -30,6 +31,7 @@ app.use(loadUser);
 app.use(securityMiddleware);
 app.use(express.json());
 
+app.use('/api/departments', requireRole(), departmentsRouter);
 app.use('/api/subjects', requireRole(), subjectRouter);
 app.use('/api/users', usersRouter);
 app.use('/api/classes', requireRole(), classesRouter);
