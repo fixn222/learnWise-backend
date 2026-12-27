@@ -20,6 +20,12 @@ const toHttpError = (e: unknown): HttpError => {
     if (code === '23505') return new HttpError(409, 'That already exists.');
     if (code === '23503') return new HttpError(409, 'A related record is missing or still in use.');
 
+    // Postgres can't store the null character, neither in text nor in JSON.
+    if (code === '22021' || code === '22P05') return new HttpError(400, "The text contains a character that can't be saved.");
+
+    // Thrown by Drizzle when a PATCH has no fields we know.
+    if (e instanceof Error && e.message === 'No values to set') return new HttpError(400, 'There is nothing to change.');
+
     // Errors from express.json(), such as malformed or oversized bodies.
     const { status, expose, message } = e as { status?: number; expose?: boolean; message?: string };
     if (expose && status) return new HttpError(status, message ?? 'Bad request');

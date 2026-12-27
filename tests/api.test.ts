@@ -669,3 +669,20 @@ test('a teacher publishes a module with a video and a PDF, and a student complet
     const roster = (await t.get(`/api/classes/${cls.id}/students`)).json.data;
     assert.equal(roster[0].completedCount, 1, 'the teacher sees it too');
 });
+
+test('empty updates and unsupported characters are explained, not a server error', async () => {
+    const t = api(teacher.cookie);
+    const cls = await makeClass();
+    const lesson = await makeLesson(await makeModule(cls.id));
+    for (const path of [`/api/lessons/${lesson}`, `/api/classes/${cls.id}`]) {
+        for (const body of [{}, { id: 1 }]) {
+            const res = await t.patch(path, body);
+            assert.equal(res.status, 400, path);
+            assert.equal(res.json.message, 'There is nothing to change.');
+        }
+    }
+    for (const body of [{ title: 'a\0b' }, { content: '<p>a\0b</p>' }, { links: [{ title: 'a\0', url: 'https://a.test' }] }]) {
+        assert.equal((await t.patch(`/api/lessons/${lesson}`, body)).status, 400, Object.keys(body)[0]);
+    }
+    assert.equal((await t.get('/api/classes?search=%00')).status, 400);
+});
