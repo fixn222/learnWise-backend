@@ -686,3 +686,360 @@ test('empty updates and unsupported characters are explained, not a server error
     }
     assert.equal((await t.get('/api/classes?search=%00')).status, 400);
 });
+
+// ---- Phase 4 ----
+
+const { quizAttempts, submissionFiles, attemptAnswers } = await import('../src/db/schema');
+
+const put = (cookie: string, path: string, body: unknown) => call('PUT', path, { cookie, body });
+const uploadTo = async (cookie: string, path: string, name = 'a.pdf') => {
+    const res = await fetch(base + path, {
+        method: 'POST',
+        headers: { cookie, 'content-type': 'application/octet-stream', 'x-file-name': name },
+        body: new Uint8Array(PDF),
+    });
+    return { status: res.status, json: (await res.json()) as any };
+};
+const inDays = (days: number) => new Date(Date.now() + days * 86_400_000).toISOString();
+
+/** A class with `student` in it. */
+const joinedClass = async () => {
+    const cls = await makeClass();
+    await api(student.cookie).post('/api/classes/join', { inviteCode: cls.inviteCode });
+    return cls as { id: number; inviteCode: string };
+};
+const makeAssignment = async (classId: number, over: object = published) => {
+    const t = api(teacher.cookie);
+    const id = (await t.post(`/api/classes/${classId}/assignments`, { title: 'Essay' })).json.data.id as number;
+    assert.equal((await t.patch(`/api/assignments/${id}`, over)).status, 200);
+    return id;
+};
+
+const MC = { type: 'multiple_choice', prompt: '2 + 2?', points: 2, options: ['3', '4', '5'], correctOption: 1 };
+const TF = { type: 'true_false', prompt: 'Water is wet', points: 1, correctOption: 0 };
+const SHORT = { type: 'short_answer', prompt: 'Why?', points: 3, sampleAnswer: 'SECRET-SAMPLE' };
+
+const makeQuiz = async (classId: number, over: object = {}, list: object[] = [MC, TF, SHORT]) => {
+    const t = api(teacher.cookie);
+    const id = (await t.post(`/api/classes/${classId}/quizzes`, { title: 'Quiz' })).json.data.id as number;
+    const ids: number[] = [];
+    for (const q of list) ids.push((await t.post(`/api/quizzes/${id}/questions`, q)).json.data.id);
+    const res = await t.patch(`/api/quizzes/${id}`, { status: 'published', ...over });
+    assert.equal(res.status, 200, JSON.stringify(res.json));
+    return { id, ids: ids as [number, number, number] };
+};
+const start = async (quizId: number, cookie = student.cookie) => api(cookie).post(`/api/quizzes/${quizId}/attempts`, {});
+const gradesOf = async (classId: number, cookie = student.cookie) =>
+    (await api(cookie).get(`/api/classes/${classId}/grades`)).json.data;
+
+test('assignments: hand in, take back, grade, and stay locked after that', async () => {
+    const cls = await joinedClass();
+    const id = await makeAssignment(cls.id, { ...published, points: 20, instructions: '<p>Hi<script>x</script></p>' });
+    const s = api(student.cookie);
+    const t = api(teacher.cookie);
+    const save = (body: object) => s.patch(`/api/assignments/${id}/submission`, body);
+    const grade = (body: object) => t.patch(`/api/assignments/${id}/grades/${student.id}`, body);
+    const row = async () => (await t.get(`/api/assignments/${id}/submissions`)).json.data[0];
+
+    const opened = (await s.get(`/api/assignments/${id}`)).json.data;
+    assert.equal(opened.instructions, '<p>Hi</p>');
+    assert.equal(opened.submission, null);
+
+    assert.equal((await save({ content: '  ', handIn: true })).status, 400, 'nothing to hand in');
+    assert.equal((await save({ content: 'my draft' })).status, 200);
+    const file = (await uploadTo(student.cookie, `/api/assignments/${id}/submission/files`)).json.data;
+    assert.deepEqual([(await row()).content, (await row()).files, (await row()).submittedAt], ['', [], null], 'drafts are private');
+    assert.equal((await t.get(`/api/submission-files/${file.id}`)).status, 404);
+
+    assert.equal((await save({ content: 'final', handIn: true })).status, 200);
+    assert.deepEqual([(await row()).content, (await row()).files[0].id, (await row()).late], ['final', file.id, false]);
+    assert.equal((await t.get(`/api/submission-files/${file.id}`)).status, 200);
+    assert.equal((await save({ content: 'changed' })).status, 409);
+    assert.equal((await s.del(`/api/submission-files/${file.id}`)).status, 409);
+    assert.equal((await uploadTo(student.cookie, `/api/assignments/${id}/submission/files`)).status, 409);
+
+    assert.equal((await s.post(`/api/assignments/${id}/submission/take-back`, {})).status, 200);
+    assert.equal((await save({ content: 'better', handIn: true })).status, 200);
+
+    for (const bad of [21, -1, 'A']) assert.equal((await grade({ grade: bad })).status, 400);
+    assert.equal((await grade({ grade: 17.5, feedback: 'Good' })).status, 200);
+    const graded = (await s.get(`/api/assignments/${id}`)).json.data.submission;
+    assert.deepEqual([graded.grade, graded.feedback], [17.5, 'Good']);
+    assert.equal((await s.post(`/api/assignments/${id}/submission/take-back`, {})).status, 409);
+    assert.equal((await t.patch(`/api/assignments/${id}`, { points: 10 })).status, 409, 'grade would be over the maximum');
+
+    // Removing the grade lets the student work on it again.
+    assert.equal((await grade({ grade: null })).status, 200);
+    assert.equal((await s.post(`/api/assignments/${id}/submission/take-back`, {})).status, 200);
+});
+
+test('assignments: late, missing, and graded without a submission', async () => {
+    const cls = await joinedClass();
+    const past = await makeAssignment(cls.id, { ...published, dueAt: inDays(-1) });
+    const future = await makeAssignment(cls.id, { ...published, dueAt: inDays(1) });
+    const s = api(student.cookie);
+    const statuses = async () => {
+        const { students } = await gradesOf(cls.id);
+        return [past, future].map((id) => students[0].grades[`assignment-${id}`]);
+    };
+    assert.deepEqual((await statuses()).map((g: any) => g.status), ['missing', 'todo']);
+    for (const id of [past, future]) await s.patch(`/api/assignments/${id}/submission`, { content: 'x', handIn: true });
+    assert.deepEqual((await statuses()).map((g: any) => [g.status, g.late]), [['submitted', true], ['submitted', false]]);
+
+    const other = await createUser('quiet', 'student');
+    await api(other.cookie).post('/api/classes/join', { inviteCode: cls.inviteCode });
+    const zero = await api(teacher.cookie).patch(`/api/assignments/${past}/grades/${other.id}`, { grade: 0 });
+    assert.equal(zero.status, 200);
+    assert.equal((await gradesOf(cls.id, other.cookie)).students[0].average, 0);
+    assert.equal((await s.patch(`/api/assignments/${past}/grades/${student.id}`, { grade: 100 })).status, 403);
+});
+
+test("nobody reaches other people's assignments, quizzes or grades", async () => {
+    const cls = await joinedClass();
+    const s = api(student.cookie);
+    const draft = await makeAssignment(cls.id, { title: 'Draft' });
+    const open = await makeAssignment(cls.id);
+    const quiz = await makeQuiz(cls.id, { maxAttempts: 1 });
+    const attempt = (await start(quiz.id)).json.data.id;
+    await s.post(`/api/attempts/${attempt}/submit`, {});
+    const mine = (await uploadTo(student.cookie, `/api/assignments/${open}/submission/files`)).json.data.id;
+    await s.patch(`/api/assignments/${open}/submission`, { content: 'x', handIn: true });
+    assert.equal((await s.get(`/api/assignments/${draft}`)).status, 404);
+
+    // Someone in the same class.
+    const mate = await createUser('mate', 'student');
+    await api(mate.cookie).post('/api/classes/join', { inviteCode: cls.inviteCode });
+    const m = api(mate.cookie);
+    assert.equal((await m.get(`/api/submission-files/${mine}`)).status, 404);
+    assert.equal((await m.del(`/api/submission-files/${mine}`)).status, 404);
+    assert.equal((await m.get(`/api/attempts/${attempt}`)).status, 404);
+    assert.equal((await m.patch(`/api/attempts/${attempt}/answers`, { answers: [] })).status, 404);
+    assert.deepEqual((await gradesOf(cls.id, mate.cookie)).students.map((p: any) => p.id), [mate.id]);
+    for (const path of [`/api/assignments/${open}/submissions`, `/api/quizzes/${quiz.id}/attempts`, `/api/classes/${cls.id}/grades.csv`, '/api/questions']) {
+        assert.equal((await m.get(path)).status, 403, path);
+    }
+    assert.equal((await m.patch(`/api/attempts/${attempt}/marks`, { marks: [] })).status, 403);
+
+    // Another teacher, and a student who isn't in the class.
+    const rival = api((await createUser('rival4', 'teacher')).cookie);
+    const outsider = api((await createUser('outsider', 'student')).cookie);
+    for (const path of [`/api/assignments/${open}`, `/api/quizzes/${quiz.id}`, `/api/attempts/${attempt}`, `/api/submission-files/${mine}`, `/api/classes/${cls.id}/grades`, `/api/classes/${cls.id}/coursework`]) {
+        assert.equal((await rival.get(path)).status, 404, `rival ${path}`);
+        assert.equal((await outsider.get(path)).status, 404, `outsider ${path}`);
+    }
+    assert.equal((await rival.patch(`/api/assignments/${open}/grades/${student.id}`, { grade: 1 })).status, 404);
+    assert.equal((await rival.patch(`/api/questions/${quiz.ids[0]}`, MC)).status, 404);
+    assert.equal((await rival.del(`/api/questions/${quiz.ids[0]}`)).status, 404);
+    assert.equal((await rival.del(`/api/attempts/${attempt}`)).status, 404);
+    assert.equal((await rival.post(`/api/questions/${quiz.ids[0]}/copy-to-bank`, {})).status, 404);
+    assert.equal((await outsider.post(`/api/quizzes/${quiz.id}/attempts`, {})).status, 404);
+    assert.equal((await outsider.patch(`/api/assignments/${open}/submission`, { content: 'x' })).status, 404);
+});
+
+test('quizzes: marked automatically, short answers by the teacher, answers never leak', async () => {
+    const cls = await joinedClass();
+    const { id, ids: [mc, tf, short] } = await makeQuiz(cls.id, { maxAttempts: 2, timeLimitMinutes: 10 });
+    const s = api(student.cookie);
+    const t = api(teacher.cookie);
+    const noAnswers = (json: unknown) => assert.doesNotMatch(JSON.stringify(json), /correctOption|sampleAnswer|SECRET-SAMPLE|awarded/);
+
+    const intro = (await s.get(`/api/quizzes/${id}`)).json.data;
+    noAnswers(intro);
+    assert.deepEqual([intro.questionCount, intro.points, intro.canStart, intro.questions], [3, 6, true, undefined]);
+
+    const a1 = (await start(id)).json.data.id;
+    const taking = (await s.get(`/api/attempts/${a1}`)).json.data;
+    noAnswers(taking);
+    assert.ok(taking.secondsLeft > 590 && taking.secondsLeft <= 600);
+    assert.equal((await start(id)).json.data.id, a1, 'starting again continues the same attempt');
+    assert.equal((await t.get(`/api/attempts/${a1}`)).status, 409);
+
+    const save = (answers: object[]) => s.patch(`/api/attempts/${a1}/answers`, { answers });
+    assert.equal((await save([{ questionId: mc, choice: 0 }, { questionId: short, text: 'because' }])).status, 200);
+    assert.equal((await save([{ questionId: mc, choice: 1 }])).status, 200, 'answers can be changed');
+    assert.equal((await save([{ questionId: mc, choice: 9 }])).status, 400);
+    assert.equal((await save([{ questionId: 999999, choice: 0 }])).status, 400);
+    assert.equal((await s.get(`/api/attempts/${a1}`)).json.data.questions[0].choice, 1);
+    assert.equal((await s.post(`/api/attempts/${a1}/submit`, { answers: [{ questionId: tf, choice: 1 }] })).status, 200);
+    assert.equal((await s.post(`/api/attempts/${a1}/submit`, {})).status, 200, 'sending twice is fine');
+    assert.equal((await save([{ questionId: tf, choice: 0 }])).status, 409);
+
+    const result = (await s.get(`/api/attempts/${a1}`)).json.data;
+    noAnswers(result);
+    assert.deepEqual([result.score, result.points, result.toMark, result.showAnswers], [2, 6, 1, false]);
+    assert.deepEqual((await gradesOf(cls.id)).students[0].grades[`quiz-${id}`], { status: 'submitted', score: null, late: false });
+
+    const mark = (questionId: number, points: number) => t.patch(`/api/attempts/${a1}/marks`, { marks: [{ questionId, points }] });
+    assert.equal((await mark(short, 4)).status, 400);
+    assert.equal((await mark(mc, 1)).status, 400);
+    assert.equal((await mark(short, 2.5)).status, 200);
+    assert.deepEqual((await gradesOf(cls.id)).students[0].grades[`quiz-${id}`], { status: 'graded', score: 4.5, late: false });
+
+    // The best attempt counts, and the answers show once none are left.
+    const a2 = (await start(id)).json.data.id;
+    await s.post(`/api/attempts/${a2}/submit`, { answers: [{ questionId: tf, choice: 0 }] });
+    assert.equal((await gradesOf(cls.id)).students[0].grades[`quiz-${id}`].score, 4.5);
+    assert.equal((await start(id)).status, 409);
+    const last = (await s.get(`/api/attempts/${a2}`)).json.data;
+    assert.equal(last.showAnswers, true);
+    assert.equal(last.questions[0].correctOption, 1);
+
+    // Correcting the answer key re-marks everyone.
+    assert.equal((await t.patch(`/api/questions/${mc}`, { ...MC, correctOption: 2 })).status, 200);
+    assert.equal((await s.get(`/api/attempts/${a1}`)).json.data.score, 2.5);
+    assert.equal((await t.patch(`/api/questions/${mc}`, { ...MC, options: ['3', '4'] })).status, 409);
+    assert.equal((await t.post(`/api/quizzes/${id}/questions`, TF)).status, 409);
+    assert.equal((await t.del(`/api/questions/${tf}`)).status, 409);
+
+    assert.equal((await t.del(`/api/attempts/${a2}`)).status, 200);
+    assert.equal((await start(id)).status, 201, 'a removed attempt can be taken again');
+});
+
+test('quizzes: time runs out on the server', async () => {
+    const cls = await joinedClass();
+    const { id, ids: [mc, tf] } = await makeQuiz(cls.id, { timeLimitMinutes: 1, maxAttempts: 1 }, [MC, TF]);
+    const s = api(student.cookie);
+    const attempt = (await start(id)).json.data.id;
+    const expire = (msAgo: number) =>
+        db.update(quizAttempts).set({ deadline: new Date(Date.now() - msAgo) }).where(eq(quizAttempts.id, attempt));
+    const answer = (questionId: number, choice: number) =>
+        s.patch(`/api/attempts/${attempt}/answers`, { answers: [{ questionId, choice }] });
+
+    await answer(mc, 1);
+    await expire(5_000);
+    assert.equal((await answer(tf, 1)).status, 200, 'a slow connection gets a few extra seconds');
+    await expire(20_000);
+    assert.equal((await answer(tf, 0)).status, 409);
+    assert.equal((await s.post(`/api/attempts/${attempt}/submit`, { answers: [{ questionId: tf, choice: 0 }] })).status, 200);
+
+    const result = (await s.get(`/api/attempts/${attempt}`)).json.data;
+    assert.deepEqual([result.finished, result.score], [true, 2], 'saved answers count, late ones do not');
+    assert.equal((await gradesOf(cls.id)).students[0].grades[`quiz-${id}`].score, 2);
+    assert.equal((await start(id)).status, 409);
+
+    // A closing time ends attempts early and stops new ones.
+    const closing = await makeQuiz(cls.id, { timeLimitMinutes: 60, closesAt: new Date(Date.now() + 30_000).toISOString() }, [MC]);
+    const open = (await start(closing.id)).json.data.id;
+    assert.ok((await s.get(`/api/attempts/${open}`)).json.data.secondsLeft <= 30);
+    const closed = await makeQuiz(cls.id, { closesAt: inDays(-1) }, [MC]);
+    assert.equal((await start(closed.id)).status, 409);
+});
+
+test('quizzes: one attempt even when started many times at once, and shuffled order is kept', async () => {
+    const cls = await joinedClass();
+    const list = Array.from({ length: 12 }, (_, i) => ({ ...TF, prompt: `Question ${i}` }));
+    const { id, ids } = await makeQuiz(cls.id, { shuffle: true, maxAttempts: 3 }, list);
+    const started = await Promise.all(Array.from({ length: 8 }, () => start(id)));
+    assert.equal(new Set(started.map((r) => r.json.data?.id)).size, 1);
+
+    const attempt = started[0]!.json.data.id;
+    const order = async () => (await api(student.cookie).get(`/api/attempts/${attempt}`)).json.data.questions.map((q: any) => q.id);
+    const first = await order();
+    assert.deepEqual(await order(), first);
+    assert.deepEqual([...first].sort((a, b) => a - b), ids);
+    assert.notDeepEqual(first, ids);
+
+    // Answers saved from two tabs at once don't break anything.
+    const saves = await Promise.all(Array.from({ length: 6 }, (_, i) =>
+        api(student.cookie).patch(`/api/attempts/${attempt}/answers`, { answers: ids.map((questionId) => ({ questionId, choice: i % 2 })) })));
+    assert.ok(saves.every((r) => r.status === 200));
+    assert.equal(await db.$count(attemptAnswers, eq(attemptAnswers.attemptId, attempt)), 12);
+});
+
+test('questions are checked, reordered and reused from the bank', async () => {
+    const cls = await makeClass();
+    const t = api(teacher.cookie);
+    const quiz = (await t.post(`/api/classes/${cls.id}/quizzes`, { title: 'Empty' })).json.data.id;
+    assert.equal((await t.patch(`/api/quizzes/${quiz}`, published)).status, 409, 'needs a question');
+    const add = (body: object) => t.post(`/api/quizzes/${quiz}/questions`, body);
+    for (const bad of [
+        { ...MC, options: ['only one'], correctOption: 0 }, { ...MC, options: ['a', 'a'] }, { ...MC, correctOption: 3 },
+        { ...MC, prompt: ' ' }, { ...TF, correctOption: 2 }, { ...SHORT, points: 0 }, { ...MC, type: 'essay' },
+    ]) assert.equal((await add(bad)).status, 400, JSON.stringify(bad));
+
+    const first = (await add(MC)).json.data.id;
+    assert.equal((await t.post(`/api/questions/${first}/copy-to-bank`, {})).status, 201);
+    assert.equal((await t.post('/api/questions', { ...SHORT, prompt: `Bank ${run}` })).status, 201);
+    const bank = (await t.get('/api/questions?limit=100')).json;
+    assert.ok(bank.pagination.total >= 2);
+    const banked = (await t.get(`/api/questions?search=Bank ${run}&type=short_answer`)).json.data;
+    assert.equal(banked.length, 1);
+
+    assert.equal((await t.post(`/api/quizzes/${quiz}/questions/from-bank`, { ids: [banked[0].id] })).status, 201);
+    const notMine = await api(admin.cookie).post(`/api/quizzes/${quiz}/questions/from-bank`, { ids: [banked[0].id] });
+    assert.equal(notMine.status, 404, "other people's banks are private");
+
+    // The quiz has its own copy, so changing the bank doesn't change the quiz.
+    await t.patch(`/api/questions/${banked[0].id}`, { ...SHORT, prompt: 'Changed' });
+    const list = async () => (await t.get(`/api/quizzes/${quiz}`)).json.data.questions;
+    assert.deepEqual((await list()).map((q: any) => q.prompt), [MC.prompt, `Bank ${run}`]);
+
+    const ids = (await list()).map((q: any) => q.id);
+    assert.equal((await put(teacher.cookie, `/api/quizzes/${quiz}/questions/order`, { ids: ids.reverse() })).status, 200);
+    assert.deepEqual((await list()).map((q: any) => q.id), ids);
+    await t.patch(`/api/quizzes/${quiz}`, published);
+    assert.equal((await t.del(`/api/questions/${ids[0]}`)).status, 200);
+    assert.equal((await t.del(`/api/questions/${ids[1]}`)).status, 409, 'published quizzes keep one question');
+});
+
+test('gradebook: averages, privacy and a CSV that is safe to open', async () => {
+    const cls = await joinedClass();
+    const t = api(teacher.cookie);
+    const evil = await createUser('evil', 'student');
+    await db.update(user).set({ name: '=HYPERLINK("http://x")' }).where(eq(user.id, evil.id));
+    await api(evil.cookie).post('/api/classes/join', { inviteCode: cls.inviteCode });
+
+    const essay = await makeAssignment(cls.id, { ...published, points: 10, title: 'Essay, "part 1"', dueAt: inDays(2) });
+    await makeAssignment(cls.id, { title: 'Hidden draft' });
+    const quiz = await makeQuiz(cls.id, { maxAttempts: 1, closesAt: inDays(1) }, [{ ...MC, points: 30 }]);
+    await t.patch(`/api/assignments/${essay}/grades/${student.id}`, { grade: 5 });
+    assert.equal((await gradesOf(cls.id)).students[0].average, 50, 'work not done yet does not count');
+
+    const attempt = (await start(quiz.id)).json.data.id;
+    await api(student.cookie).post(`/api/attempts/${attempt}/submit`, { answers: [{ questionId: quiz.ids[0], choice: 1 }] });
+    const book = await gradesOf(cls.id, teacher.cookie);
+    assert.deepEqual(book.work.map((w: any) => w.key), [`quiz-${quiz.id}`, `assignment-${essay}`]);
+    assert.equal(book.students.find((p: any) => p.id === student.id).average, 87.5, 'weighted by points: 35 of 40');
+    assert.equal(book.students.find((p: any) => p.id === evil.id).average, null);
+
+    const list = (await t.get(`/api/classes/${cls.id}/coursework`)).json.data.work;
+    assert.deepEqual(list.map((w: any) => [w.title, w.draft, w.handedIn]), [['Quiz', false, 1], ['Essay, "part 1"', false, 1], ['Hidden draft', true, 0]]);
+    assert.equal((await api(student.cookie).get(`/api/classes/${cls.id}/coursework`)).json.data.work.length, 2);
+
+    const res = await fetch(`${base}/api/classes/${cls.id}/grades.csv`, { headers: { cookie: teacher.cookie } });
+    assert.match(res.headers.get('content-disposition')!, /attachment; filename="Section A grades\.csv"/);
+    const bytes = Buffer.from(await res.arrayBuffer());
+    assert.deepEqual([...bytes.subarray(0, 3)], [0xef, 0xbb, 0xbf], 'tells Excel it is UTF-8');
+    const csv = bytes.subarray(3).toString();
+    assert.ok(csv.startsWith('"Name","Email","Quiz (out of 30)","Essay, ""part 1"" (out of 10)","Average %"\r\n'), csv);
+    assert.ok(csv.includes(`"'=HYPERLINK(""http://x"")"`));
+    assert.ok(csv.includes(`"${student.email}",30,5,87.5\r\n`));
+});
+
+test('deleting assignments, students and classes removes their files', async () => {
+    const paths = async (fileId: number) => {
+        const [row] = await db.select().from(submissionFiles).where(eq(submissionFiles.id, fileId));
+        return `uploads/test/${row!.storageKey.split(':')[1]}`;
+    };
+    const cls = await makeClass();
+    const leaver = await createUser('leaver', 'student');
+    await api(leaver.cookie).post('/api/classes/join', { inviteCode: cls.inviteCode });
+    const handIn = async (cookie: string) => {
+        const id = await makeAssignment(cls.id);
+        assert.equal((await uploadTo(teacher.cookie, `/api/assignments/${id}/files`)).status, 201);
+        return { id, path: await paths((await uploadTo(cookie, `/api/assignments/${id}/submission/files`)).json.data.id) };
+    };
+    const one = await handIn(leaver.cookie);
+    assert.ok(await exists(one.path));
+    assert.equal((await api(teacher.cookie).del(`/api/assignments/${one.id}`)).status, 200);
+    assert.ok(!(await exists(one.path)));
+
+    const two = await handIn(leaver.cookie);
+    assert.equal((await api(admin.cookie).del(`/api/users/${leaver.id}`)).status, 200);
+    assert.ok(!(await exists(two.path)));
+
+    await api(student.cookie).post('/api/classes/join', { inviteCode: cls.inviteCode });
+    const three = await handIn(student.cookie);
+    assert.equal((await api(admin.cookie).del(`/api/classes/${cls.id}`)).status, 200);
+    assert.ok(!(await exists(three.path)));
+});

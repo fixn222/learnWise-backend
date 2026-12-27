@@ -1,16 +1,15 @@
 import express, { type NextFunction, type Request, type Response } from 'express';
-import { pipeline } from 'node:stream/promises';
 import { and, asc, eq, max } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../db';
 import { classes, lessonFiles, lessonProgress, lessons, lessonStatusEnum, modules } from '../db/schema';
 import { lockClass, visibleTo } from '../lib/class-access';
-import { allowedExtensions, fileTypeOf, MAX_FILE_BYTES } from '../lib/file-types';
-import { HttpError, parseId } from '../lib/http';
+import { MAX_FILE_BYTES } from '../lib/file-types';
+import { HttpError, orderSchema, parseId, requireSameItems } from '../lib/http';
 import { cleanLessonHtml, parseVideoUrl } from '../lib/lesson-content';
 import { filesInLesson, filesInModule, findLesson, lockLesson, lockModule } from '../lib/lessons';
-import { openStoredFile, removeStoredFiles, storeFile } from '../lib/storage';
-import { readFile, receiveFile } from '../lib/uploads';
+import { removeStoredFiles } from '../lib/storage';
+import { receiveFile, saveUpload, sendFile } from '../lib/uploads';
 import { requireRole } from '../middleware/auth';
 
 const router = express.Router();
@@ -21,7 +20,6 @@ const MAX_FILES_PER_LESSON = 20;
 
 const title = z.string().trim().min(2).max(255);
 const titleSchema = z.object({ title });
-const orderSchema = z.object({ ids: z.array(z.number().int().positive()).max(1000) });
 
 const lessonSchema = z
     .object({
@@ -45,14 +43,6 @@ const lessonSchema = z
     .partial();
 
 const fileColumns = { id: lessonFiles.id, name: lessonFiles.name, size: lessonFiles.size };
-
-/** Checks that `ids` is exactly the current items in a new order, e.g. nothing added meanwhile. */
-const requireSameItems = (current: { id: number }[], ids: number[]) => {
-    const wanted = new Set(ids);
-    if (ids.length !== current.length || wanted.size !== ids.length || !current.every((row) => wanted.has(row.id))) {
-        throw new HttpError(409, 'The list has changed. Reload the page and try again.');
-    }
-};
 
 // ---- Modules ----
 
@@ -277,26 +267,15 @@ router.post(
     ...receiveFile(MAX_FILE_BYTES),
     async (req: Request<{ id: string }>, res: Response) => {
         const lessonId = parseId(req.params.id);
-        const { name, data } = readFile(req, allowedExtensions);
-
-        const storageKey = await storeFile(data);
-        try {
-            const saved = await db.transaction(async (tx) => {
-                await lockLesson(tx, lessonId, req.user!);
-                if ((await tx.$count(lessonFiles, eq(lessonFiles.lessonId, lessonId))) >= MAX_FILES_PER_LESSON) {
-                    throw new HttpError(409, `A lesson can have up to ${MAX_FILES_PER_LESSON} files.`);
-                }
-                const [row] = await tx
-                    .insert(lessonFiles)
-                    .values({ lessonId, name, size: data.length, storageKey })
-                    .returning(fileColumns);
-                return row;
-            });
-            res.status(201).json({ data: saved });
-        } catch (e) {
-            await removeStoredFiles([storageKey]);
-            throw e;
-        }
+        const saved = await saveUpload(req, async (tx, file) => {
+            await lockLesson(tx, lessonId, req.user!);
+            if ((await tx.$count(lessonFiles, eq(lessonFiles.lessonId, lessonId))) >= MAX_FILES_PER_LESSON) {
+                throw new HttpError(409, `A lesson can have up to ${MAX_FILES_PER_LESSON} files.`);
+            }
+            const [row] = await tx.insert(lessonFiles).values({ lessonId, ...file }).returning(fileColumns);
+            return row;
+        });
+        res.status(201).json({ data: saved });
     }
 );
 
@@ -310,27 +289,8 @@ router.get('/files/:id', async (req, res) => {
     const file = await findFile(parseId(req.params.id));
     await findLesson(file.lessonId, req.user!);
 
-    const type = fileTypeOf(file.name);
-    const stream = await openStoredFile(file.storageKey);
-
-    if (type?.inline) res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeRfc5987(file.name)}`);
-    else res.attachment(file.name);
-    res.setHeader('Content-Type', type?.mime ?? 'application/octet-stream');
-    res.setHeader('Content-Length', file.size);
-    // Never guess the type, and never keep a copy: access can be taken away.
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Cache-Control', 'private, no-store');
-
-    try {
-        await pipeline(stream, res);
-    } catch (e) {
-        // Closing the tab mid-download is normal.
-        if ((e as { code?: string }).code !== 'ERR_STREAM_PREMATURE_CLOSE') throw e;
-    }
+    await sendFile(res, file);
 });
-
-const encodeRfc5987 = (value: string) =>
-    encodeURIComponent(value).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
 
 router.delete('/files/:id', staff, async (req, res) => {
     const file = await findFile(parseId(req.params.id));
