@@ -1,4 +1,3 @@
-import nodemailer from 'nodemailer';
 import { env } from '../config/env';
 
 type Message = { to: string; subject: string; text: string; html: string };
@@ -21,10 +20,6 @@ const sendWithResend = async (message: Message) => {
         throw new Error(`Resend refused the email (${res.status}): ${body?.message ?? res.statusText}`);
     }
 };
-
-const smtp = env.SMTP_URL && !env.RESEND_API_KEY ? nodemailer.createTransport(env.SMTP_URL) : null;
-
-export const emailProvider = env.RESEND_API_KEY ? 'Resend' : smtp ? 'SMTP' : null;
 
 const escapeHtml = (value: string) =>
     value.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
@@ -52,21 +47,18 @@ const renderHtml = ({ subject, intro, action, url }: LinkEmail) => `<!doctype ht
 export const sendLinkEmail = async (email: LinkEmail) => {
     const { to, subject, intro, action, url } = email;
 
-    if (!emailProvider) {
-        // Development only: env.ts requires a provider in production.
+    if (!env.RESEND_API_KEY) {
+        // Development only: env.ts requires the key in production.
         console.log(`\n[email] To: ${to}\n[email] ${subject}\n[email] ${url}\n`);
         return;
     }
 
-    const message = {
+    await sendWithResend({
         to,
         subject,
         text: `${intro}\n\n${action}: ${url}\n\n${FOOTER}`,
         html: renderHtml(email),
-    };
-
-    if (smtp) await smtp.sendMail({ from: env.EMAIL_FROM, ...message });
-    else await sendWithResend(message);
+    });
 };
 
 // Auth requests don't wait for delivery: waiting would reveal, by response time, which emails exist.

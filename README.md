@@ -12,8 +12,9 @@ Express 5, Drizzle ORM (Postgres), Better Auth and Arcjet.
 
 ## Email
 
-Verification and password-reset emails are sent with Resend (`RESEND_API_KEY`) or any
-SMTP provider (`SMTP_URL`); see `.env.example`. With neither, links are printed in the terminal.
+Verification and password-reset emails are sent with [Resend](https://resend.com). Set
+`RESEND_API_KEY` in `.env`; without it, links are printed in the terminal. To email anyone other
+than yourself, verify a domain in Resend and set `EMAIL_FROM` to an address on it.
 
 Check your setup with:
 

@@ -29,7 +29,6 @@
     "dotenv": "^17.3.1",
     "drizzle-orm": "^0.45.4",
     "express": "^5.2.1",
-    "nodemailer": "^11.4.0",
     "nodemon": "^3.1.14",
     "pg": "^8.23.1",
     "sanitize-html": "^2.19.0",
@@ -39,7 +38,6 @@
   },
   "devDependencies": {
     "@types/cors": "^2.8.19",
-    "@types/nodemailer": "^8.0.2",
     "@types/pg": "^8.23.1",
     "@types/sanitize-html": "^2.16.2",
     "drizzle-kit": "^0.31.10",
