@@ -29,9 +29,8 @@ const envSchema = z
         BETTER_AUTH_SECRET: z.string().min(32, 'must be at least 32 characters (openssl rand -base64 32)'),
         BETTER_AUTH_URL: z.url().default('http://localhost:8000'),
         ARCJET_KEY: isTest ? optional : z.string().min(1, 'is required'),
-        // Email goes through Resend if its key is set, otherwise through SMTP.
+        // Without it, email links are printed in the terminal (development only).
         RESEND_API_KEY: optional,
-        SMTP_URL: optional,
         EMAIL_FROM: optional,
         // Without it, lesson files are kept in ./uploads (development only) and banners are off.
         UPLOADTHING_TOKEN: z.preprocess(
@@ -39,13 +38,13 @@ const envSchema = z
             z.string().refine(isUploadThingToken, 'copy the whole token from the UploadThing dashboard, under API Keys').optional()
         ),
     })
-    .refine((env) => !isProduction || env.RESEND_API_KEY || env.SMTP_URL, {
+    .refine((env) => !isProduction || env.RESEND_API_KEY, {
         path: ['RESEND_API_KEY'],
-        message: 'set this or SMTP_URL in production, otherwise nobody can verify their email',
+        message: 'is required in production, otherwise nobody can verify their email',
     })
-    .refine((env) => !env.SMTP_URL || env.RESEND_API_KEY || env.EMAIL_FROM, {
+    .refine((env) => !isProduction || env.EMAIL_FROM, {
         path: ['EMAIL_FROM'],
-        message: 'is required with SMTP_URL: use an address your email provider has verified',
+        message: 'is required in production: use an address on a domain you verified in Resend',
     });
 
 const parsed = envSchema.safeParse(process.env);

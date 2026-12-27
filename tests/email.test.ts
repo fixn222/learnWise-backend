@@ -7,7 +7,6 @@ Object.assign(process.env, {
     FRONTEND_URL: 'http://localhost:5173',
     BETTER_AUTH_SECRET: 'test-secret-test-secret-test-secret',
     RESEND_API_KEY: 'test-key',
-    SMTP_URL: '',
     EMAIL_FROM: '',
 });
 
