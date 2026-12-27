@@ -3,7 +3,9 @@ import { randomUUID } from 'node:crypto';
 import { eq, inArray } from 'drizzle-orm';
 import { env } from '../config/env';
 import { db, pool } from '../db';
-import { account, classes, departments, enrollments, lessons, modules, subjects, user } from '../db/schema';
+import {
+    account, assignments, classes, departments, enrollments, lessons, modules, questions, quizzes, subjects, user,
+} from '../db/schema';
 import { auth } from '../lib/auth';
 
 if (env.isProduction) {
@@ -132,6 +134,47 @@ await db.transaction(async (tx) => {
                 title: 'Nested loops',
                 position: 2,
                 content: '<p>This one is still a draft, so students can\'t see it.</p>',
+            },
+        ]);
+    }
+
+    // An assignment and a quiz, unless the class already has some.
+    const hasWork = demoClass
+        && ((await tx.$count(assignments, eq(assignments.classId, demoClass.id)))
+            || (await tx.$count(quizzes, eq(quizzes.classId, demoClass.id))));
+    if (demoClass && !hasWork) {
+        await tx.insert(assignments).values({
+            classId: demoClass.id,
+            title: 'Your first program',
+            instructions: '<p>Write a program that asks for a name and says hello. Hand in your code.</p>',
+            points: 20,
+            dueAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+            status: 'published',
+        });
+        const [quiz] = await tx
+            .insert(quizzes)
+            .values({
+                classId: demoClass.id,
+                title: 'Variables quiz',
+                instructions: '<p>Three quick questions.</p>',
+                timeLimitMinutes: 10,
+                maxAttempts: 2,
+                status: 'published',
+            })
+            .returning({ id: quizzes.id });
+        await tx.insert(questions).values([
+            {
+                quizId: quiz!.id, type: 'multiple_choice', position: 1, points: 2, correctOption: 1,
+                prompt: 'After x = 2 and x = x + 3, what is x?', options: ['2', '5', '23'],
+            },
+            {
+                quizId: quiz!.id, type: 'true_false', position: 2, points: 1, correctOption: 0,
+                prompt: "A variable's value can change.", options: ['True', 'False'],
+            },
+            {
+                quizId: quiz!.id, type: 'short_answer', position: 3, points: 2,
+                prompt: 'Why use a variable instead of typing the value again?',
+                sampleAnswer: 'You only change it in one place, and the name explains what it means.',
             },
         ]);
     }

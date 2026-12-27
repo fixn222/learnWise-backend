@@ -4,6 +4,7 @@ import { and, asc, count, desc, eq, getTableColumns, ilike, or } from 'drizzle-o
 import { z } from 'zod';
 import { db } from '../db';
 import { classes, classStatusEnum, departments, enrollments, subjects, user } from '../db/schema';
+import { filesInClassAssignments } from '../lib/assignments';
 import { lockClass, visibleTo, type CurrentUser, type Tx } from '../lib/class-access';
 import { contains, HttpError, paginate, paginationSchema, parseId, searchSchema } from '../lib/http';
 import { completedLessonCount, filesInClass, publishedLessonCount } from '../lib/lessons';
@@ -231,7 +232,7 @@ router.delete('/:id', requireRole('admin'), async (req, res) => {
 
     const { data, files } = await db.transaction(async (tx) => {
         const data = await lockClass(tx, id, req.user!);
-        const files = await filesInClass(tx, id);
+        const files = [...(await filesInClass(tx, id)), ...(await filesInClassAssignments(tx, id))];
         await tx.delete(classes).where(eq(classes.id, id));
         return { data, files };
     });

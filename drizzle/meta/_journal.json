@@ -22,6 +22,13 @@
       "when": 1798295508520,
       "tag": "0002_learning_content",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1798406110592,
+      "tag": "0003_assignments_and_quizzes",
+      "breakpoints": true
     }
   ]
 }

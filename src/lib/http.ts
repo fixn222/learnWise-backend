@@ -36,3 +36,14 @@ export const parseId = (value: unknown): number => {
     if (!parsed.success) throw new HttpError(404, 'Not found.');
     return parsed.data;
 };
+
+/** Checks that `ids` is exactly the current items in a new order, e.g. nothing added meanwhile. */
+export const requireSameItems = (current: { id: number }[], ids: number[]) => {
+    const wanted = new Set(ids);
+    if (ids.length !== current.length || wanted.size !== ids.length || !current.every((row) => wanted.has(row.id))) {
+        throw new HttpError(409, 'The list has changed. Reload the page and try again.');
+    }
+};
+
+/** The body of a "save this order" request. */
+export const orderSchema = z.object({ ids: z.array(z.number().int().positive()).max(1000) });

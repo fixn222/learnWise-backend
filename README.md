@@ -34,6 +34,16 @@ Leave the app's access setting on public, because class banners need it.
 To upload a file, send its bytes as `application/octet-stream` with the URL-encoded name in an
 `X-File-Name` header.
 
+## Quizzes and grades
+
+- The server keeps the time. An attempt ends when it's handed in or its deadline passes, with 15
+  seconds of slack for slow connections.
+- Scores are worked out from the answers each time and never stored, so correcting a question
+  re-marks everyone. The best attempt counts.
+- Students see correct answers once the quiz closes or, if it has no closing time, when they have
+  no attempts left.
+- Averages only count work that has been graded, weighted by points.
+
 ## Roles
 
 Everyone signs up as a student. To make the first admin, sign up in the app, then run:
@@ -67,6 +77,23 @@ Errors are always `{ error, message, details? }`.
 | `GET /api/lessons/:id`, `GET /api/files/:id` | people in the class; students need the lesson to be published |
 | `POST /api/lessons/:id/files`, `DELETE /api/files/:id` | admin, or the class's teacher |
 | `PUT` and `DELETE /api/lessons/:id/completion` | student in the class |
+| `GET /api/classes/:id/coursework` (assignments and quizzes) | people in the class; students see their own status |
+| `POST /api/classes/:id/assignments`, `PATCH` and `DELETE /api/assignments/:id` | admin, or the class's teacher |
+| `GET /api/assignments/:id`, `GET /api/assignment-files/:id` | people in the class, once published |
+| `POST /api/assignments/:id/files`, `DELETE /api/assignment-files/:id` | admin, or the class's teacher |
+| `PATCH /api/assignments/:id/submission` with `{ content, handIn }`, `POST .../submission/take-back` | student in the class |
+| `POST /api/assignments/:id/submission/files`, `DELETE /api/submission-files/:id` | student, until handed in |
+| `GET /api/submission-files/:id` | that student, and staff once it's handed in |
+| `GET /api/assignments/:id/submissions`, `PATCH /api/assignments/:id/grades/:studentId` | admin, or the class's teacher |
+| `POST /api/classes/:id/quizzes`, `PATCH` and `DELETE /api/quizzes/:id` | admin, or the class's teacher |
+| `GET /api/quizzes/:id` | people in the class; only staff get the questions |
+| `POST /api/quizzes/:id/questions` (and `/order`, `/from-bank`), `PATCH` and `DELETE /api/questions/:id` | admin, or the class's teacher |
+| `GET` and `POST /api/questions`, `POST /api/questions/:id/copy-to-bank` (own question bank) | admin, teacher |
+| `POST /api/quizzes/:id/attempts`, `PATCH /api/attempts/:id/answers`, `POST /api/attempts/:id/submit` | student in the class |
+| `GET /api/attempts/:id` | that student, and staff once it's finished |
+| `GET /api/quizzes/:id/attempts`, `PATCH /api/attempts/:id/marks`, `DELETE /api/attempts/:id` | admin, or the class's teacher |
+| `GET /api/classes/:id/grades` | staff get the whole class, students only themselves |
+| `GET /api/classes/:id/grades.csv` | admin, or the class's teacher |
 | `/api/users` (list, invite, edit, delete) | admin |
 
 ## Tests

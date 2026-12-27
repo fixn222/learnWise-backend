@@ -10,7 +10,10 @@ import departmentsRouter from './routes/departments.route';
 import subjectRouter from './routes/subjects.route';
 import usersRouter from './routes/users.route';
 import classesRouter from './routes/classes.route';
+import assignmentsRouter from './routes/assignments.route';
+import gradesRouter from './routes/grades.route';
 import lessonsRouter from './routes/lessons.route';
+import quizzesRouter from './routes/quizzes.route';
 
 const app = express();
 app.disable('x-powered-by');
@@ -37,7 +40,7 @@ app.use('/api/departments', requireRole(), departmentsRouter);
 app.use('/api/subjects', requireRole(), subjectRouter);
 app.use('/api/users', usersRouter);
 app.use('/api/classes', requireRole(), classesRouter);
-app.use('/api', requireRole(), lessonsRouter);
+app.use('/api', requireRole(), lessonsRouter, assignmentsRouter, quizzesRouter, gradesRouter);
 
 app.use(notFound);
 app.use(errorHandler);
