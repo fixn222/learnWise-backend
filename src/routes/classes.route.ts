@@ -1,17 +1,18 @@
-import express from 'express';
+import express, { type Request, type Response } from 'express';
 import { randomInt } from 'node:crypto';
-import { and, asc, count, desc, eq, getTableColumns, ilike, inArray, or, type SQL } from 'drizzle-orm';
+import { and, asc, count, desc, eq, getTableColumns, ilike, or } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../db';
 import { classes, classStatusEnum, departments, enrollments, subjects, user } from '../db/schema';
+import { lockClass, visibleTo, type CurrentUser, type Tx } from '../lib/class-access';
 import { contains, HttpError, paginate, paginationSchema, parseId, searchSchema } from '../lib/http';
+import { completedLessonCount, filesInClass, publishedLessonCount } from '../lib/lessons';
+import { removeStoredFiles, storePublicImage } from '../lib/storage';
+import { readFile, receiveFile } from '../lib/uploads';
 import { requireRole } from '../middleware/auth';
 
 const router = express.Router();
 const staff = requireRole('admin', 'teacher');
-
-type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
-type CurrentUser = NonNullable<Express.Request['user']>;
 
 const DAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'] as const;
 const time = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Use 24-hour HH:MM');
@@ -26,7 +27,6 @@ const bodySchema = z.object({
     capacity: z.number().int().min(1).max(10_000),
     status: z.enum(classStatusEnum.enumValues).optional(),
     bannerUrl: z.url({ protocol: /^https$/ }).max(2000).nullish(),
-    bannerCldPubId: z.string().max(500).nullish(),
     schedules: z
         .array(
             z
@@ -47,16 +47,6 @@ const CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 const createInviteCode = () =>
     Array.from({ length: 8 }, () => CODE_ALPHABET[randomInt(CODE_ALPHABET.length)]).join('');
 
-/** The classes this user may see: admins all, teachers their own, students the ones they joined. */
-const visibleTo = (currentUser: CurrentUser): SQL | undefined => {
-    if (currentUser.role === 'admin') return undefined;
-    if (currentUser.role === 'teacher') return eq(classes.teacherId, currentUser.id);
-    return inArray(
-        classes.id,
-        db.select({ id: enrollments.classId }).from(enrollments).where(eq(enrollments.studentId, currentUser.id))
-    );
-};
-
 const selectClasses = (currentUser: CurrentUser) => {
     const { inviteCode, ...publicColumns } = getTableColumns(classes);
 
@@ -69,18 +59,15 @@ const selectClasses = (currentUser: CurrentUser) => {
             department: { id: departments.id, name: departments.name },
             teacher: { id: user.id, name: user.name, image: user.image },
             studentCount: db.$count(enrollments, eq(enrollments.classId, classes.id)),
+            lessonCount: publishedLessonCount(classes.id),
+            ...(currentUser.role === 'student'
+                ? { completedCount: completedLessonCount(classes.id, currentUser.id) }
+                : {}),
         })
         .from(classes)
         .innerJoin(subjects, eq(classes.subjectId, subjects.id))
         .innerJoin(departments, eq(subjects.departmentId, departments.id))
         .innerJoin(user, eq(classes.teacherId, user.id));
-};
-
-/** Locks a class the current user may manage. Other people's classes look like they don't exist. */
-const lockClass = async (tx: Tx, id: number, currentUser: CurrentUser) => {
-    const [row] = await tx.select().from(classes).where(and(eq(classes.id, id), visibleTo(currentUser))).for('update');
-    if (!row) throw new HttpError(404, 'Class not found.');
-    return row;
 };
 
 const requireSubject = async (tx: Tx, id: number) => {
@@ -129,6 +116,12 @@ router.get('/', async (req, res) => {
     ]);
 
     res.json({ data, pagination: paginate(page, limit, totals[0]?.total ?? 0) });
+});
+
+// Uploaded before the class is saved, which then stores the returned address as bannerUrl.
+router.post('/banner', staff, ...receiveFile(5 * 1024 * 1024), async (req: Request, res: Response) => {
+    const { data, extension, mime } = readFile(req, ['.png', '.jpg', '.jpeg', '.webp']);
+    res.status(201).json({ data: { url: await storePublicImage(data, extension, mime) } });
 });
 
 router.post('/', staff, async (req, res) => {
@@ -234,8 +227,16 @@ router.patch('/:id', staff, async (req, res) => {
 
 // Permanent, and removes enrollments. Teachers archive their classes instead.
 router.delete('/:id', requireRole('admin'), async (req, res) => {
-    const [data] = await db.delete(classes).where(eq(classes.id, parseId(req.params.id))).returning();
-    if (!data) throw new HttpError(404, 'Class not found.');
+    const id = parseId(req.params.id);
+
+    const { data, files } = await db.transaction(async (tx) => {
+        const data = await lockClass(tx, id, req.user!);
+        const files = await filesInClass(tx, id);
+        await tx.delete(classes).where(eq(classes.id, id));
+        return { data, files };
+    });
+    await removeStoredFiles(files);
+
     res.json({ data });
 });
 
@@ -271,7 +272,13 @@ router.get('/:id/students', staff, async (req, res) => {
     const [totals, data] = await Promise.all([
         db.select({ total: count() }).from(enrollments).innerJoin(user, eq(enrollments.studentId, user.id)).where(where),
         db
-            .select({ id: user.id, name: user.name, email: user.email, image: user.image })
+            .select({
+                id: user.id,
+                name: user.name,
+                email: user.email,
+                image: user.image,
+                completedCount: completedLessonCount(id, user.id),
+            })
             .from(enrollments)
             .innerJoin(user, eq(enrollments.studentId, user.id))
             .where(where)

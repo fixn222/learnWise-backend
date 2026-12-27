@@ -145,3 +145,6 @@ vite.config.ts.timestamp-*
 .vite/
 # APM license key
 apminsightnode.json
+
+# Lesson files uploaded in development
+uploads/

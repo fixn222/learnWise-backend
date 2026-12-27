@@ -10,6 +10,7 @@ import departmentsRouter from './routes/departments.route';
 import subjectRouter from './routes/subjects.route';
 import usersRouter from './routes/users.route';
 import classesRouter from './routes/classes.route';
+import lessonsRouter from './routes/lessons.route';
 
 const app = express();
 app.disable('x-powered-by');
@@ -29,12 +30,14 @@ app.all('/api/auth/*splat', toNodeHandler(auth));
 
 app.use(loadUser);
 app.use(securityMiddleware);
-app.use(express.json());
+// Long lessons don't fit in the default 100 KB.
+app.use(express.json({ limit: '1mb' }));
 
 app.use('/api/departments', requireRole(), departmentsRouter);
 app.use('/api/subjects', requireRole(), subjectRouter);
 app.use('/api/users', usersRouter);
 app.use('/api/classes', requireRole(), classesRouter);
+app.use('/api', requireRole(), lessonsRouter);
 
 app.use(notFound);
 app.use(errorHandler);

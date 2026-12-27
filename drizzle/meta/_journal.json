@@ -15,6 +15,13 @@
       "when": 1774071877284,
       "tag": "0001_eager_white_queen",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1798295508520,
+      "tag": "0002_learning_content",
+      "breakpoints": true
     }
   ]
 }
