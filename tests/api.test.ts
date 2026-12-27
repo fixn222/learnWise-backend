@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 import type { Server } from 'node:http';
+import { access, rm } from 'node:fs/promises';
 import { after, before, test } from 'node:test';
 
 const url = process.env.TEST_DATABASE_URL;
@@ -19,6 +20,7 @@ Object.assign(process.env, {
     // Never send real email from tests.
     RESEND_API_KEY: '',
     SMTP_URL: '',
+    UPLOADTHING_TOKEN: '',
 });
 
 const { default: app } = await import('../src/app');
@@ -111,6 +113,7 @@ after(async () => {
     server?.close();
     server?.closeAllConnections();
     await pool.end();
+    await rm('uploads/test', { recursive: true, force: true });
 });
 
 const newClass = (over: object = {}) => ({
@@ -404,4 +407,265 @@ test('users: rename, delete, and what blocks deleting', async () => {
     assert.equal((await a.del(`/api/users/${u.id}`)).status, 200);
     assert.equal((await api(u.cookie).get('/api/subjects')).status, 401);
     assert.strictEqual((await a.get(`/api/classes/${cls.id}`)).json.data.studentCount, 0);
+});
+
+// ---- Phase 3 ----
+
+const { cleanLessonHtml, parseVideoUrl } = await import('../src/lib/lesson-content');
+const { lessonFiles } = await import('../src/db/schema');
+
+const PDF = Buffer.from('%PDF-1.4\nhello');
+
+const upload = async (cookie: string, lessonId: number, name: string, data: Buffer) => {
+    const res = await fetch(`${base}/api/lessons/${lessonId}/files`, {
+        method: 'POST',
+        headers: { cookie, 'content-type': 'application/octet-stream', 'x-file-name': encodeURIComponent(name) },
+        body: new Uint8Array(data),
+    });
+    return { status: res.status, json: (await res.json()) as any };
+};
+
+const makeModule = async (classId: number, title = 'Module') =>
+    (await api(teacher.cookie).post(`/api/classes/${classId}/modules`, { title })).json.data.id as number;
+const makeLesson = async (moduleId: number, title = 'Lesson', over: object = {}) => {
+    const t = api(teacher.cookie);
+    const id = (await t.post(`/api/modules/${moduleId}/lessons`, { title })).json.data.id as number;
+    if (Object.keys(over).length) assert.equal((await t.patch(`/api/lessons/${id}`, over)).status, 200);
+    return id;
+};
+const published = { status: 'published' };
+const stored = async (fileId: number) => {
+    const [row] = await db.select().from(lessonFiles).where(eq(lessonFiles.id, fileId));
+    return `uploads/test/${row!.storageKey.split(':')[1]}`;
+};
+const exists = (path: string) => access(path).then(() => true, () => false);
+
+test('lesson text keeps formatting and drops anything that runs code', () => {
+    const ok = '<h2>Hi</h2><p><strong>a</strong> <em>b</em></p><ul><li>c</li></ul>';
+    assert.equal(cleanLessonHtml(ok), ok);
+    const cleaned = cleanLessonHtml(
+        '<p onclick="x()">a</p><script>x()</script><img src=x onerror=x()><iframe src="//evil"></iframe>' +
+        '<a href="javascript:x()">b</a><a href="&#106;avascript:x()">c</a><svg onload=x()><style>p{}</style>'
+    );
+    assert.doesNotMatch(cleaned, /script|onclick|onerror|onload|img|iframe|svg|style/i);
+    assert.match(cleanLessonHtml('<a href="https://a.test">x</a>'), /rel="noopener noreferrer nofollow"/);
+});
+
+test('video links: YouTube and Vimeo only', () => {
+    const id = 'dQw4w9WgXcQ';
+    for (const url of [
+        `https://www.youtube.com/watch?v=${id}&t=10`, `https://youtu.be/${id}?si=x`, `https://m.youtube.com/shorts/${id}`,
+        `https://www.youtube.com/embed/${id}`,
+    ]) assert.equal(parseVideoUrl(url)?.embedUrl, `https://www.youtube-nocookie.com/embed/${id}`, url);
+    assert.equal(parseVideoUrl('https://vimeo.com/123/abc1')?.embedUrl, 'https://player.vimeo.com/video/123?h=abc1');
+    // What we store must parse to the same video again.
+    for (const url of [`https://youtu.be/${id}`, 'https://player.vimeo.com/video/123?h=abc1']) {
+        assert.deepEqual(parseVideoUrl(parseVideoUrl(url)!.url), parseVideoUrl(url));
+    }
+    for (const url of ['javascript:alert(1)', 'https://evil.test/watch?v=' + id, 'https://youtube.com.evil.test/embed/' + id, 'https://youtu.be/"><script>', 'nope']) {
+        assert.equal(parseVideoUrl(url), null, url);
+    }
+});
+
+test('students only see published lessons in classes they joined', async () => {
+    const cls = await makeClass();
+    const s = api(student.cookie);
+    const mod = await makeModule(cls.id, 'Visible');
+    const hidden = await makeModule(cls.id, 'Only drafts');
+    const pub = await makeLesson(mod, 'Published', { ...published, content: '<p>x</p><script>1</script>' });
+    const draft = await makeLesson(mod, 'Draft');
+    await makeLesson(hidden, 'Draft 2');
+    const file = (await upload(teacher.cookie, draft, 'secret.pdf', PDF)).json.data;
+
+    assert.equal((await s.get(`/api/classes/${cls.id}/content`)).status, 404);
+    assert.equal((await s.get(`/api/lessons/${pub}`)).status, 404);
+    assert.equal((await s.patch(`/api/lessons/${pub}`, published)).status, 403);
+    await s.post('/api/classes/join', { inviteCode: cls.inviteCode });
+
+    const { modules } = (await s.get(`/api/classes/${cls.id}/content`)).json.data;
+    assert.deepEqual(modules.map((m: any) => [m.title, m.lessons.map((l: any) => l.title)]), [['Visible', ['Published']]]);
+    const lesson = (await s.get(`/api/lessons/${pub}`)).json.data;
+    assert.equal(lesson.content, '<p>x</p>');
+    assert.equal(lesson.class.id, cls.id);
+    assert.equal((await s.get(`/api/lessons/${draft}`)).status, 404);
+    assert.equal((await s.get(`/api/files/${file.id}`)).status, 404);
+    assert.equal((await call('PUT', `/api/lessons/${draft}/completion`, { cookie: student.cookie })).status, 404);
+
+    const all = (await api(teacher.cookie).get(`/api/classes/${cls.id}/content`)).json.data.modules;
+    assert.deepEqual(all.map((m: any) => m.lessons.length), [2, 1]);
+
+    const rival = await createUser('rival', 'teacher');
+    const r = api(rival.cookie);
+    assert.equal((await r.get(`/api/lessons/${pub}`)).status, 404);
+    assert.equal((await r.patch(`/api/lessons/${pub}`, { title: 'Mine' })).status, 404);
+    assert.equal((await r.del(`/api/modules/${mod}`)).status, 404);
+    assert.equal((await r.post(`/api/classes/${cls.id}/modules`, { title: 'Mine' })).status, 404);
+    assert.equal((await r.post(`/api/modules/${mod}/lessons`, { title: 'Mine' })).status, 404);
+    assert.equal((await r.get(`/api/files/${file.id}`)).status, 404);
+    assert.equal((await r.del(`/api/files/${file.id}`)).status, 404);
+    assert.equal((await upload(rival.cookie, pub, 'a.pdf', PDF)).status, 404);
+});
+
+test('modules and lessons can be reordered', async () => {
+    const cls = await makeClass();
+    const put = (path: string, ids: number[]) => call('PUT', path, { cookie: teacher.cookie, body: { ids } });
+    const [a, b] = [await makeModule(cls.id, 'AA'), await makeModule(cls.id, 'BB')];
+    const [x, y, z] = [await makeLesson(a, 'XX'), await makeLesson(a, 'YY'), await makeLesson(a, 'ZZ')];
+    assert.equal((await put(`/api/classes/${cls.id}/modules/order`, [b, a])).status, 200);
+    assert.equal((await put(`/api/modules/${a}/lessons/order`, [z, x, y])).status, 200);
+    for (const ids of [[z, x], [z, x, x], [z, x, y, 999999]]) {
+        assert.equal((await put(`/api/modules/${a}/lessons/order`, ids)).status, 409);
+    }
+    const { modules } = (await api(teacher.cookie).get(`/api/classes/${cls.id}/content`)).json.data;
+    assert.deepEqual(modules.map((m: any) => m.id), [b, a]);
+    assert.deepEqual(modules[1].lessons.map((l: any) => l.id), [z, x, y]);
+});
+
+test('progress counts published lessons and shows on class pages', async () => {
+    const cls = await makeClass();
+    const mod = await makeModule(cls.id);
+    const [one] = [await makeLesson(mod, 'One', published), await makeLesson(mod, 'Two', published), await makeLesson(mod, 'Draft')];
+    const s = api(student.cookie);
+    await s.post('/api/classes/join', { inviteCode: cls.inviteCode });
+    const mark = (method: string, cookie = student.cookie) => call(method, `/api/lessons/${one}/completion`, { cookie });
+    const counts = async () => {
+        const c = (await s.get(`/api/classes/${cls.id}`)).json.data;
+        return [c.completedCount, c.lessonCount];
+    };
+
+    assert.deepEqual(await counts(), [0, 2]);
+    assert.equal((await mark('PUT')).status, 200);
+    assert.equal((await mark('PUT')).status, 200);
+    assert.equal((await mark('PUT', teacher.cookie)).status, 403);
+    assert.deepEqual(await counts(), [1, 2]);
+    const listed = (await s.get('/api/classes?limit=100')).json.data.find((c: any) => c.id === cls.id);
+    assert.deepEqual([listed.completedCount, listed.lessonCount], [1, 2]);
+    assert.strictEqual((await s.get(`/api/lessons/${one}`)).json.data.completed, true);
+    const roster = (await api(teacher.cookie).get(`/api/classes/${cls.id}/students`)).json.data;
+    assert.strictEqual(roster[0].completedCount, 1);
+
+    await api(teacher.cookie).patch(`/api/lessons/${one}`, { status: 'draft' });
+    assert.deepEqual(await counts(), [0, 1]);
+    await api(teacher.cookie).patch(`/api/lessons/${one}`, published);
+    assert.equal((await mark('DELETE')).status, 200);
+    assert.deepEqual(await counts(), [0, 2]);
+});
+
+test('files: safe types only, private, and removed with their lesson', async () => {
+    const cls = await makeClass();
+    const mod = await makeModule(cls.id);
+    const lesson = await makeLesson(mod, 'With files', published);
+    const up = (name: string, data: Buffer) => upload(teacher.cookie, lesson, name, data);
+
+    for (const [name, data, status] of [
+        ['page.html', Buffer.from('<script>'), 400],
+        ['logo.svg', Buffer.from('<svg>'), 400],
+        ['noextension', PDF, 400],
+        ['fake.pdf', Buffer.from('<html>'), 400],
+        ['empty.pdf', Buffer.alloc(0), 400],
+        ['big.pdf', Buffer.concat([PDF, Buffer.alloc(10 * 1024 * 1024)]), 413],
+    ] as const) assert.equal((await up(name, data)).status, status, name);
+    assert.equal((await upload(student.cookie, lesson, 'a.pdf', PDF)).status, 403);
+
+    const ok = await up('../../Résumé "1".pdf', PDF);
+    assert.equal(ok.status, 201);
+    assert.equal(ok.json.data.name, 'Résumé "1".pdf');
+    const txt = (await up('notes.txt', Buffer.from('hi'))).json.data;
+
+    const get = (id: number, cookie?: string) => fetch(`${base}/api/files/${id}`, { headers: cookie ? { cookie } : {} });
+    assert.equal((await get(ok.json.data.id)).status, 401);
+    assert.equal((await get(ok.json.data.id, student.cookie)).status, 404);
+    await api(student.cookie).post('/api/classes/join', { inviteCode: cls.inviteCode });
+    const res = await get(ok.json.data.id, student.cookie);
+    assert.deepEqual(Buffer.from(await res.arrayBuffer()), PDF);
+    assert.equal(res.headers.get('content-type'), 'application/pdf');
+    assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+    assert.match(res.headers.get('content-disposition')!, /^inline; filename\*=UTF-8''R%C3%A9sum%C3%A9%20%221%22\.pdf$/);
+    const attached = await get(txt.id, student.cookie);
+    assert.match(attached.headers.get('content-disposition')!, /^attachment/);
+    await attached.text();
+
+    const [pdfPath, txtPath] = [await stored(ok.json.data.id), await stored(txt.id)];
+    assert.ok(await exists(pdfPath));
+    assert.equal((await api(teacher.cookie).del(`/api/files/${txt.id}`)).status, 200);
+    assert.ok(!(await exists(txtPath)));
+    assert.equal((await api(teacher.cookie).del(`/api/lessons/${lesson}`)).status, 200);
+    assert.ok(!(await exists(pdfPath)));
+
+    // Deleting a module or a whole class cleans up too.
+    for (const remove of [(m: number) => api(teacher.cookie).del(`/api/modules/${m}`), () => api(admin.cookie).del(`/api/classes/${cls.id}`)]) {
+        const m = await makeModule(cls.id, 'Temporary');
+        const file = (await upload(teacher.cookie, await makeLesson(m), 'a.pdf', PDF)).json.data;
+        const path = await stored(file.id);
+        assert.ok(await exists(path));
+        assert.equal((await remove(m)).status, 200);
+        assert.ok(!(await exists(path)));
+    }
+});
+
+test('lesson details are validated', async () => {
+    const lesson = await makeLesson(await makeModule((await makeClass()).id));
+    const t = api(teacher.cookie);
+    const saved = await t.patch(`/api/lessons/${lesson}`, {
+        videoUrl: 'https://youtu.be/dQw4w9WgXcQ', links: [{ title: 'Docs', url: 'https://example.test' }],
+    });
+    assert.equal(saved.json.data.videoUrl, 'https://www.youtube.com/watch?v=dQw4w9WgXcQ');
+    assert.equal((await t.get(`/api/lessons/${lesson}`)).json.data.videoEmbedUrl, 'https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ');
+    assert.equal((await t.patch(`/api/lessons/${lesson}`, { videoUrl: '' })).json.data.videoUrl, null);
+    assert.equal((await t.patch(`/api/lessons/${lesson}`, { title: 'Renamed' })).json.data.links.length, 1);
+    for (const bad of [{ videoUrl: 'https://evil.test' }, { links: [{ title: 'x', url: 'javascript:alert(1)' }] }, { title: '' }, { status: 'live' }]) {
+        assert.equal((await t.patch(`/api/lessons/${lesson}`, bad)).status, 400, JSON.stringify(bad));
+    }
+});
+
+test('banner uploads: staff only, images only', async () => {
+    const send = async (cookie: string, name: string, data: Buffer) => {
+        const res = await fetch(`${base}/api/classes/banner`, {
+            method: 'POST',
+            headers: { cookie, 'content-type': 'application/octet-stream', 'x-file-name': name },
+            body: new Uint8Array(data),
+        });
+        await res.text();
+        return res.status;
+    };
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 1]);
+    assert.equal(await send(student.cookie, 'a.png', png), 403);
+    assert.equal(await send(teacher.cookie, 'a.pdf', PDF), 400);
+    assert.equal(await send(teacher.cookie, 'a.png', PDF), 400);
+    assert.equal(await send(teacher.cookie, 'a.png', Buffer.concat([png, Buffer.alloc(5 * 1024 * 1024)])), 413);
+    // Everything about it is fine, but storage isn't set up in this test.
+    assert.equal(await send(teacher.cookie, 'a.png', png), 503);
+});
+
+test('a teacher publishes a module with a video and a PDF, and a student completes it', async () => {
+    const t = api(teacher.cookie);
+    const s = api(student.cookie);
+    const cls = await makeClass();
+    await s.post('/api/classes/join', { inviteCode: cls.inviteCode });
+    const progress = async () => {
+        const { completedCount, lessonCount } = (await s.get(`/api/classes/${cls.id}`)).json.data;
+        return `${completedCount} of ${lessonCount}`;
+    };
+
+    const lesson = await makeLesson(await makeModule(cls.id, 'Week 1'), 'Introduction', {
+        content: '<p>Watch the video, then read the PDF.</p>',
+        videoUrl: 'https://youtu.be/dQw4w9WgXcQ',
+    });
+    assert.equal((await upload(teacher.cookie, lesson, 'notes.pdf', PDF)).status, 201);
+    assert.equal(await progress(), '0 of 0', 'drafts stay hidden');
+
+    assert.equal((await t.patch(`/api/lessons/${lesson}`, published)).status, 200);
+    assert.equal(await progress(), '0 of 1');
+
+    // The student finds the lesson from the class page and opens everything in it.
+    const { modules } = (await s.get(`/api/classes/${cls.id}/content`)).json.data;
+    const opened = (await s.get(`/api/lessons/${modules[0].lessons[0].id}`)).json.data;
+    assert.match(opened.videoEmbedUrl, /\/embed\/dQw4w9WgXcQ$/);
+    const file = await fetch(`${base}/api/files/${opened.files[0].id}`, { headers: { cookie: student.cookie } });
+    assert.deepEqual(Buffer.from(await file.arrayBuffer()), PDF);
+
+    assert.equal((await call('PUT', `/api/lessons/${lesson}/completion`, { cookie: student.cookie })).status, 200);
+    assert.equal(await progress(), '1 of 1');
+    const roster = (await t.get(`/api/classes/${cls.id}/students`)).json.data;
+    assert.equal(roster[0].completedCount, 1, 'the teacher sees it too');
 });

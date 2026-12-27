@@ -1,9 +1,9 @@
 // Demo data for development. Safe to run again: existing rows are left alone.
 import { randomUUID } from 'node:crypto';
-import { inArray } from 'drizzle-orm';
+import { eq, inArray } from 'drizzle-orm';
 import { env } from '../config/env';
 import { db, pool } from '../db';
-import { account, classes, departments, enrollments, subjects, user } from '../db/schema';
+import { account, classes, departments, enrollments, lessons, modules, subjects, user } from '../db/schema';
 import { auth } from '../lib/auth';
 
 if (env.isProduction) {
@@ -91,6 +91,49 @@ await db.transaction(async (tx) => {
         await tx.insert(enrollments).values(
             created.flatMap((c) => students.map((s) => ({ classId: c.id, studentId: need(userIds, s.email) })))
         );
+    }
+
+    // Lessons for the demo CS class, unless someone has already added some.
+    const [demoClass] = await tx.select({ id: classes.id }).from(classes).where(eq(classes.inviteCode, 'DEMOCS22'));
+    if (demoClass && !(await tx.$count(modules, eq(modules.classId, demoClass.id)))) {
+        const [basics, loops] = await tx
+            .insert(modules)
+            .values([
+                { classId: demoClass.id, title: 'Getting started', position: 1 },
+                { classId: demoClass.id, title: 'Repeating things', position: 2 },
+            ])
+            .returning({ id: modules.id });
+
+        await tx.insert(lessons).values([
+            {
+                moduleId: basics!.id,
+                title: 'What is a program?',
+                position: 1,
+                status: 'published',
+                content: '<p>A program is a list of <strong>instructions</strong> that a computer follows in order.</p><h2>Try it</h2><ol><li>Write down the steps to make tea.</li><li>Give them to a friend and see what they get wrong.</li></ol>',
+            },
+            {
+                moduleId: basics!.id,
+                title: 'Variables',
+                position: 2,
+                status: 'published',
+                content: '<p>A variable is a name for a value, so you can use it again later.</p><pre><code>score = 10\nscore = score + 5</code></pre>',
+                links: [{ title: 'Python tutorial: numbers', url: 'https://docs.python.org/3/tutorial/introduction.html' }],
+            },
+            {
+                moduleId: loops!.id,
+                title: 'Loops',
+                position: 1,
+                status: 'published',
+                content: '<p>A loop repeats instructions until you tell it to stop.</p>',
+            },
+            {
+                moduleId: loops!.id,
+                title: 'Nested loops',
+                position: 2,
+                content: '<p>This one is still a draft, so students can\'t see it.</p>',
+            },
+        ]);
     }
 });
 

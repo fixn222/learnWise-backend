@@ -10,6 +10,16 @@ if (!isProduction) process.env.ARCJET_ENV ??= 'development';
 // Treat `KEY=` in .env the same as a missing key.
 const optional = z.preprocess((v) => (v === '' ? undefined : v), z.string().optional());
 
+/** The token is base64-encoded JSON. The older "sk_live_..." secret keys don't work any more. */
+const isUploadThingToken = (value: string) => {
+    try {
+        const token = JSON.parse(Buffer.from(value, 'base64').toString());
+        return Boolean(token.apiKey && token.appId && token.regions?.length);
+    } catch {
+        return false;
+    }
+};
+
 const envSchema = z
     .object({
         NODE_ENV: z.string().default('development'),
@@ -23,6 +33,11 @@ const envSchema = z
         RESEND_API_KEY: optional,
         SMTP_URL: optional,
         EMAIL_FROM: optional,
+        // Without it, lesson files are kept in ./uploads (development only) and banners are off.
+        UPLOADTHING_TOKEN: z.preprocess(
+            (v) => (v === '' ? undefined : v),
+            z.string().refine(isUploadThingToken, 'copy the whole token from the UploadThing dashboard, under API Keys').optional()
+        ),
     })
     .refine((env) => !isProduction || env.RESEND_API_KEY || env.SMTP_URL, {
         path: ['RESEND_API_KEY'],

@@ -43,6 +43,7 @@ export const classes = pgTable('classes', {
     teacherId: text('teacher_id').notNull().references(() => user.id, { onDelete: 'restrict' }),
     inviteCode: text('invite_code').notNull().unique(),
     name: varchar('name', {length: 255}).notNull(),
+    // Not used any more: a leftover from when banners were in Cloudinary.
     bannerCldPubId: text('banner_cld_pub_id'),
     bannerUrl: text('banner_url'),
     description: text('description'),
@@ -63,6 +64,57 @@ export const enrollments = pgTable('enrollments', {
     unique('enrollments_student_id_class_id_unique').on(table.studentId, table.classId),
     index('enrollments_student_id_idx').on(table.studentId),
     index('enrollments_class_id_idx').on(table.classId),
+]);
+
+export const lessonStatusEnum = pgEnum('lesson_status', ['draft', 'published']);
+
+export type LessonLink = { title: string; url: string };
+
+export const modules = pgTable('modules', {
+    id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
+    classId: integer('class_id').notNull().references(() => classes.id, { onDelete: 'cascade' }),
+    title: varchar('title', {length: 255}).notNull(),
+    position: integer('position').notNull(),
+    ...timestamps
+}, (table) => [
+    index('modules_class_id_idx').on(table.classId),
+]);
+
+export const lessons = pgTable('lessons', {
+    id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
+    moduleId: integer('module_id').notNull().references(() => modules.id, { onDelete: 'cascade' }),
+    title: varchar('title', {length: 255}).notNull(),
+    // HTML, cleaned by lib/lesson-content.ts before it is saved.
+    content: text('content').default('').notNull(),
+    videoUrl: text('video_url'),
+    links: jsonb('links').$type<LessonLink[]>().default([]).notNull(),
+    status: lessonStatusEnum('status').default('draft').notNull(),
+    position: integer('position').notNull(),
+    ...timestamps
+}, (table) => [
+    index('lessons_module_id_idx').on(table.moduleId),
+]);
+
+export const lessonFiles = pgTable('lesson_files', {
+    id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
+    lessonId: integer('lesson_id').notNull().references(() => lessons.id, { onDelete: 'cascade' }),
+    name: varchar('name', {length: 255}).notNull(),
+    size: integer('size').notNull(),
+    // Where lib/storage.ts put it, e.g. "local:<uuid>".
+    storageKey: text('storage_key').notNull().unique(),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+}, (table) => [
+    index('lesson_files_lesson_id_idx').on(table.lessonId),
+]);
+
+/** One row per lesson a student has completed. */
+export const lessonProgress = pgTable('lesson_progress', {
+    lessonId: integer('lesson_id').notNull().references(() => lessons.id, { onDelete: 'cascade' }),
+    studentId: text('student_id').notNull().references(() => user.id, { onDelete: 'cascade' }),
+    completedAt: timestamp('completed_at').defaultNow().notNull(),
+}, (table) => [
+    primaryKey({ columns: [table.studentId, table.lessonId] }),
+    index('lesson_progress_lesson_id_idx').on(table.lessonId),
 ]);
 
 export const departmentRelations = relations(departments, ({ many }) => ({ subjects: many(subjects) }));
@@ -109,3 +161,7 @@ export type NewClass = typeof classes.$inferInsert;
 
 export type Enrollment = typeof enrollments.$inferSelect;
 export type NewEnrollment = typeof enrollments.$inferInsert;
+
+export type Module = typeof modules.$inferSelect;
+export type Lesson = typeof lessons.$inferSelect;
+export type LessonFile = typeof lessonFiles.$inferSelect;
