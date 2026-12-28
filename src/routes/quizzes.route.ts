@@ -12,6 +12,7 @@ import {
     contains, HttpError, orderSchema, paginate, paginationSchema, parseId, requireSameItems, searchSchema,
 } from '../lib/http';
 import { cleanLessonHtml } from '../lib/lesson-content';
+import { notify, removeNotifications, workChanged } from '../lib/notifications';
 import {
     attemptScores, awardedPoints, findAttempt, findQuiz, hasAttempts, isClosed, isFinished,
     lockAttempt, lockQuiz, mayShowAnswers, needsMarking, requireNoAttempts, saveAnswers,
@@ -139,11 +140,16 @@ router.patch('/quizzes/:id', staff, async (req, res) => {
     const body = quizSchema.parse(req.body);
 
     const data = await db.transaction(async (tx) => {
-        await lockQuiz(tx, id, req.user!);
+        const before = await lockQuiz(tx, id, req.user!);
         if (body.status === 'published' && !(await tx.$count(questions, eq(questions.quizId, id)))) {
             throw new HttpError(409, 'Add a question before publishing this quiz.');
         }
         const [row] = await tx.update(quizzes).set(body).where(eq(quizzes.id, id)).returning();
+        await workChanged(
+            tx, 'quiz', before.classId,
+            { ...before, dueAt: before.closesAt },
+            { ...row!, dueAt: row!.closesAt }
+        );
         return row;
     });
 
@@ -154,6 +160,7 @@ router.delete('/quizzes/:id', staff, async (req, res) => {
     const id = parseId(req.params.id);
     const data = await db.transaction(async (tx) => {
         const quiz = await lockQuiz(tx, id, req.user!);
+        await removeNotifications(tx, ['quiz', 'quiz_due', 'quiz_grade'], [id]);
         await tx.delete(quizzes).where(eq(quizzes.id, id));
         return quiz;
     });
@@ -480,7 +487,7 @@ router.get('/quizzes/:id/attempts', staff, async (req, res) => {
 
 // The teacher's marks for short answers.
 router.patch('/attempts/:id/marks', staff, async (req, res) => {
-    const { attempt } = await findAttempt(parseId(req.params.id), req.user!);
+    const { attempt, quiz } = await findAttempt(parseId(req.params.id), req.user!);
     const { marks } = z
         .object({
             marks: z.array(z.object({ questionId: z.number().int().positive(), points: z.number().min(0) })).min(1).max(MAX_QUESTIONS),
@@ -508,6 +515,13 @@ router.patch('/attempts/:id/marks', staff, async (req, res) => {
                     set: { points },
                 });
         }
+
+        const [score] = await attemptScores(eq(quizAttempts.id, locked.id), tx);
+        if (score?.toMark === 0) {
+            await notify(tx, [locked.studentId], {
+                kind: 'quiz_grade', refId: quiz.id, classId: quiz.classId, title: quiz.title,
+            });
+        }
     });
     res.json({ data: { id: attempt.id } });
 });
@@ -515,7 +529,10 @@ router.patch('/attempts/:id/marks', staff, async (req, res) => {
 // Gives a student their attempt back, for example after a computer problem.
 router.delete('/attempts/:id', staff, async (req, res) => {
     const { attempt } = await findAttempt(parseId(req.params.id), req.user!);
-    await db.delete(quizAttempts).where(eq(quizAttempts.id, attempt.id));
+    await db.transaction(async (tx) => {
+        await tx.delete(quizAttempts).where(eq(quizAttempts.id, attempt.id));
+        await removeNotifications(tx, ['quiz_grade'], [attempt.quizId], attempt.studentId);
+    });
     res.json({ data: { id: attempt.id } });
 });
 

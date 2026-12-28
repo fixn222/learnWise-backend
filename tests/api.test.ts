@@ -1042,3 +1042,275 @@ test('deleting assignments, students and classes removes their files', async () 
     assert.equal((await api(admin.cookie).del(`/api/classes/${cls.id}`)).status, 200);
     assert.ok(!(await exists(three.path)));
 });
+
+// ---- Phase 5: communication ----
+
+const { notifications } = await import('../src/db/schema');
+const { createDeadlineReminders, sendSummaries } = await import('../src/lib/notification-job');
+
+const inbox = async (cookie: string, classId: number) =>
+    (await api(cookie).get('/api/notifications?limit=100')).json.data
+        .filter((n: any) => n.class.id === classId);
+const texts = async (cookie: string, classId: number) => (await inbox(cookie, classId)).map((n: any) => n.text).sort();
+const post = { title: 'Hello', content: 'First <b>post</b>' };
+
+test('announcements: staff post, students read and are told', async () => {
+    const cls = await joinedClass();
+    const t = api(teacher.cookie);
+    const s = api(student.cookie);
+    const path = `/api/classes/${cls.id}/announcements`;
+    assert.equal((await s.post(path, post)).status, 403);
+    assert.equal((await t.post(path, { title: 'Hello', content: '  ' })).status, 400);
+    const { id } = (await t.post(path, post)).json.data;
+
+    const [seen] = (await s.get(path)).json.data;
+    assert.deepEqual([seen.content, seen.author.id, seen.editedAt], [post.content, teacher.id, null]);
+    assert.equal(seen.author.email, undefined, 'email addresses stay private');
+    assert.deepEqual(await texts(student.cookie, cls.id), ['Announcement: Hello']);
+    assert.deepEqual(await texts(teacher.cookie, cls.id), []);
+
+    const outsider = await createUser('outsider5', 'teacher');
+    const o = api(outsider.cookie);
+    assert.deepEqual(
+        [(await o.get(path)).status, (await o.post(path, post)).status, (await o.patch(`/api/announcements/${id}`, post)).status, (await o.del(`/api/announcements/${id}`)).status],
+        [404, 404, 404, 404]
+    );
+    assert.equal((await t.patch(`/api/announcements/${id}`, { content: 'Fixed' })).status, 200);
+    assert.ok((await s.get(path)).json.data[0].editedAt);
+    assert.equal((await t.del(`/api/announcements/${id}`)).status, 200);
+    assert.deepEqual(await texts(student.cookie, cls.id), []);
+});
+
+test('discussions: reply, edit your own, and moderation by the teacher', async () => {
+    const cls = await joinedClass();
+    const other = await createUser('classmate', 'student');
+    await api(other.cookie).post('/api/classes/join', { inviteCode: cls.inviteCode });
+    const stranger = await createUser('stranger5', 'student');
+    const [t, s, o, x] = [teacher, student, other, stranger].map((u) => api(u.cookie)) as [any, any, any, any];
+
+    const topic = (await s.post(`/api/classes/${cls.id}/discussions`, post)).json.data;
+    const path = `/api/discussions/${topic.id}`;
+    assert.deepEqual(await texts(teacher.cookie, cls.id), ['New discussion: Hello']);
+    assert.deepEqual(await texts(other.cookie, cls.id), [], 'a classmate has not joined the conversation');
+
+    for (const [method, url, body] of [
+        ['GET', `/api/classes/${cls.id}/discussions`], ['POST', `/api/classes/${cls.id}/discussions`, post],
+        ['GET', path], ['GET', `${path}/replies`], ['POST', `${path}/replies`, { content: 'x' }],
+        ['PATCH', path, { title: 'xx' }], ['DELETE', path],
+    ] as [string, string, unknown?][]) {
+        assert.equal((await call(method, url, { cookie: stranger.cookie, body })).status, 404, `${method} ${url}`);
+    }
+
+    const reply = (await o.post(`${path}/replies`, { content: 'Me too' })).json.data;
+    await o.post(`${path}/replies`, { content: 'And again' });
+    assert.deepEqual(await texts(student.cookie, cls.id), ['New replies in: Hello'], 'one, not two');
+    assert.deepEqual(await texts(other.cookie, cls.id), [], 'not about your own reply');
+    assert.equal((await s.get(`/api/classes/${cls.id}/discussions`)).json.data[0].replyCount, 2);
+
+    assert.equal((await x.patch(`/api/replies/${reply.id}`, { content: 'x' })).status, 404);
+    assert.equal((await s.patch(`/api/replies/${reply.id}`, { content: 'x' })).status, 403);
+    assert.equal((await s.del(`/api/replies/${reply.id}`)).status, 403);
+    assert.equal((await t.patch(`/api/replies/${reply.id}`, { content: 'x' })).status, 403, 'staff cannot rewrite posts');
+    assert.equal((await t.patch(path, { title: 'Other' })).status, 403);
+    assert.equal((await o.patch(`/api/replies/${reply.id}`, { content: 'Edited' })).status, 200);
+    assert.equal((await s.del(path)).status, 409, 'has replies');
+    assert.equal((await s.patch(path, { locked: true })).status, 403);
+
+    assert.equal((await t.patch(path, { locked: true })).status, 200);
+    assert.equal((await o.post(`${path}/replies`, { content: 'x' })).status, 409);
+    assert.equal((await o.patch(`/api/replies/${reply.id}`, { content: 'x' })).status, 409);
+    assert.equal((await s.patch(path, { title: 'Changed' })).status, 409);
+    assert.equal((await t.post(`${path}/replies`, { content: 'Closing this' })).status, 201);
+    assert.deepEqual(await texts(other.cookie, cls.id), ['New replies in: Hello']);
+
+    assert.equal((await t.del(`/api/replies/${reply.id}`)).status, 200);
+    const left = (await s.get(`${path}/replies`)).json.data;
+    assert.deepEqual(left.map((r: any) => r.content), ['And again', 'Closing this'], 'oldest first');
+
+    // Posts stay when their author's account goes.
+    assert.equal((await api(admin.cookie).del(`/api/users/${other.id}`)).status, 200);
+    assert.equal((await s.get(`${path}/replies`)).json.data[0].author, null);
+    assert.equal((await t.del(path)).status, 200);
+    assert.deepEqual(await texts(student.cookie, cls.id), []);
+});
+
+test('people who left the class are not told about replies', async () => {
+    const cls = await joinedClass();
+    const leaver = await createUser('leaver5', 'student');
+    const l = api(leaver.cookie);
+    await l.post('/api/classes/join', { inviteCode: cls.inviteCode });
+    const { id } = (await l.post(`/api/classes/${cls.id}/discussions`, post)).json.data;
+    await api(teacher.cookie).post(`/api/discussions/${id}/replies`, { content: 'Answer' });
+    assert.equal((await inbox(leaver.cookie, cls.id)).length, 1);
+    assert.equal((await l.del(`/api/classes/${cls.id}/students/${leaver.id}`)).status, 200);
+    assert.equal((await inbox(leaver.cookie, cls.id)).length, 0);
+    await api(teacher.cookie).post(`/api/discussions/${id}/replies`, { content: 'Again' });
+    assert.equal((await inbox(leaver.cookie, cls.id)).length, 0);
+});
+
+test('publishing and grading notify once, and unpublishing takes it back', async () => {
+    const cls = await joinedClass();
+    const t = api(teacher.cookie);
+    const module = await makeModule(cls.id);
+    const lesson = await makeLesson(module, 'Loops', {});
+    const see = () => texts(student.cookie, cls.id);
+    assert.deepEqual(await see(), [], 'drafts are private');
+    await t.patch(`/api/lessons/${lesson}`, published);
+    await t.patch(`/api/lessons/${lesson}`, { title: 'Loops!' });
+    assert.deepEqual(await see(), ['New lesson: Loops!'], 'the new title, told once');
+    await t.patch(`/api/lessons/${lesson}`, { status: 'draft' });
+    assert.deepEqual(await see(), []);
+
+    const essay = await makeAssignment(cls.id, { ...published, title: 'Essay' });
+    const grade = (body: object) => t.patch(`/api/assignments/${essay}/grades/${student.id}`, body);
+    await grade({ grade: 5 });
+    assert.deepEqual(await see(), ['Graded: Essay', 'New assignment: Essay']);
+    const s = api(student.cookie);
+    await s.post('/api/notifications/read', {});
+    await grade({ grade: 5 });
+    const unread = async () => (await inbox(student.cookie, cls.id)).filter((n: any) => !n.readAt).map((n: any) => n.text);
+    assert.deepEqual(await unread(), [], 'saving the same grade again is not news');
+    await grade({ grade: 6 });
+    assert.deepEqual(await unread(), ['Graded: Essay']);
+    await grade({ grade: null });
+    assert.deepEqual(await see(), ['New assignment: Essay']);
+
+    const { id: quizId } = await makeQuiz(cls.id, { title: 'Quiz' });
+    const attempt = (await start(quizId)).json.data.id;
+    const questions = (await s.get(`/api/attempts/${attempt}`)).json.data.questions;
+    const short = questions.find((q: any) => q.type === 'short_answer').id;
+    await s.post(`/api/attempts/${attempt}/submit`, { answers: [{ questionId: short, text: 'Because' }] });
+    assert.ok(!(await see()).includes('Marked: Quiz'));
+    await t.patch(`/api/attempts/${attempt}/marks`, { marks: [{ questionId: short, points: 1 }] });
+    assert.ok((await see()).includes('Marked: Quiz'));
+
+    await t.del(`/api/attempts/${attempt}`);
+    assert.ok(!(await see()).includes('Marked: Quiz'), 'they can start again, so there is no mark');
+
+    await t.del(`/api/quizzes/${quizId}`);
+    await t.del(`/api/assignments/${essay}`);
+    assert.deepEqual(await see(), []);
+});
+
+test('notifications follow changes to what they are about', async () => {
+    const cls = await joinedClass();
+    const [t, s] = [api(teacher.cookie), api(student.cookie)];
+    const see = () => texts(student.cookie, cls.id);
+
+    const essay = await makeAssignment(cls.id, { ...published, title: 'Esay', dueAt: inDays(3) });
+    await t.patch(`/api/assignments/${essay}/grades/${student.id}`, { grade: 5 });
+    await s.post('/api/notifications/read', {});
+    const dueAt = inDays(6);
+    await t.patch(`/api/assignments/${essay}`, { title: 'Essay', dueAt });
+    const now = await inbox(student.cookie, cls.id);
+    assert.deepEqual(now.map((n: any) => n.text).sort(), ['Graded: Essay', 'New assignment: Essay']);
+    assert.equal(new Date(now.find((n: any) => n.kind === 'assignment').dueAt).getTime(), new Date(dueAt).getTime());
+    assert.equal(now.find((n: any) => n.kind === 'assignment_grade').dueAt, null);
+    assert.ok(now.every((n: any) => n.readAt), 'a correction is not news');
+    await t.patch(`/api/assignments/${essay}`, { status: 'draft' });
+    assert.deepEqual(await see(), [], 'the grade would lead to a page they cannot open');
+
+    const { id } = (await t.post(`/api/classes/${cls.id}/announcements`, { ...post, title: 'Tirp' })).json.data;
+    await t.patch(`/api/announcements/${id}`, { title: 'Trip' });
+    const topic = (await t.post(`/api/classes/${cls.id}/discussions`, { ...post, title: 'Qestions' })).json.data;
+    await t.patch(`/api/discussions/${topic.id}`, { title: 'Questions' });
+    assert.deepEqual(await see(), ['Announcement: Trip', 'New discussion: Questions']);
+});
+
+test('notifications are private and can be marked as read', async () => {
+    const cls = await joinedClass();
+    await api(teacher.cookie).post(`/api/classes/${cls.id}/announcements`, post);
+    const [mine] = await inbox(student.cookie, cls.id);
+    const nosy = await createUser('nosy5', 'student');
+    await api(nosy.cookie).post('/api/notifications/read', { ids: [mine.id] });
+    assert.equal((await inbox(student.cookie, cls.id))[0].readAt, null);
+    assert.equal((await inbox(nosy.cookie, cls.id)).length, 0);
+
+    const s = api(student.cookie);
+    const count = async () => (await s.get('/api/notifications/unread')).json.data.count;
+    const before = await count();
+    await s.post('/api/notifications/read', { ids: [mine.id] });
+    assert.equal(await count(), before - 1);
+    assert.equal((await call('GET', '/api/notifications')).status, 401);
+});
+
+test('deadline reminders: one each, only for work not done, renewed when the date moves', async () => {
+    const cls = await joinedClass();
+    const t = api(teacher.cookie);
+    const soon = await makeAssignment(cls.id, { ...published, title: 'Soon', dueAt: inDays(1) });
+    const done = await makeAssignment(cls.id, { ...published, title: 'Done', dueAt: inDays(1) });
+    await makeAssignment(cls.id, { ...published, title: 'Later', dueAt: inDays(5) });
+    await makeAssignment(cls.id, { ...published, title: 'Past', dueAt: inDays(-1) });
+    await makeAssignment(cls.id, { title: 'Draft', dueAt: inDays(1) });
+    await makeQuiz(cls.id, { ...published, title: 'Quiz', closesAt: inDays(1) });
+    await api(student.cookie).patch(`/api/assignments/${done}/submission`, { content: 'x', handIn: true });
+
+    await Promise.all([createDeadlineReminders(), createDeadlineReminders()]);
+    const reminders = async () => (await texts(student.cookie, cls.id)).filter((text: string) => / soon: /.test(text));
+    assert.deepEqual(await reminders(), ['Closing soon: Quiz', 'Due soon: Soon']);
+
+    await t.patch(`/api/assignments/${soon}`, { dueAt: inDays(4) });
+    await createDeadlineReminders();
+    assert.deepEqual(await reminders(), ['Closing soon: Quiz']);
+    await t.patch(`/api/assignments/${soon}`, { dueAt: inDays(1.2) });
+    await createDeadlineReminders();
+    assert.deepEqual(await reminders(), ['Closing soon: Quiz', 'Due soon: Soon']);
+});
+
+test('summary email: unread only, once a day, can be turned off, and stops at the limit', async () => {
+    // Everyone else's waiting news would take up the limit.
+    await db.update(notifications).set({ readAt: new Date() });
+    const cls = await makeClass();
+    const [reader, off, idle] = [await createUser('reader', 'student'), await createUser('off', 'student'), await createUser('idle', 'student')];
+    for (const u of [reader, off, idle]) await api(u.cookie).post('/api/classes/join', { inviteCode: cls.inviteCode });
+    assert.equal((await api(off.cookie).patch('/api/settings/notifications', { emailSummary: false })).status, 200);
+    assert.equal((await api(off.cookie).get('/api/settings/notifications')).json.data.emailSummary, false);
+    await api(teacher.cookie).post(`/api/classes/${cls.id}/announcements`, { ...post, title: 'Trip' });
+    await api(teacher.cookie).post(`/api/classes/${cls.id}/announcements`, { ...post, title: 'Exam' });
+    await api(idle.cookie).post('/api/notifications/read', {});
+
+    const day = (hours: number) => {
+        const date = new Date();
+        date.setUTCDate(date.getUTCDate() + 1);
+        date.setUTCHours(hours, 0, 0, 0);
+        return date;
+    };
+    const sent = (u: typeof reader) => emails.filter((m) => m.includes(`To: ${u.email}`) && m.includes('in LearnWise'));
+
+    await sendSummaries(day(6), 100);
+    await sendSummaries(day(8), 0);
+    assert.equal(sent(reader).length, 0, 'too early, and no room');
+
+    await Promise.all([sendSummaries(day(8), 100), sendSummaries(day(8), 100)]);
+    assert.equal(sent(reader).length, 1);
+    assert.match(sent(reader)[0]!, /You have 2 updates in LearnWise\n- Announcement: Exam \(Section A\)\n- Announcement: Trip/);
+    assert.deepEqual([sent(off).length, sent(idle).length], [0, 0]);
+
+    await api(teacher.cookie).post(`/api/classes/${cls.id}/announcements`, { ...post, title: 'Third' });
+    await sendSummaries(day(20), 100);
+    assert.equal(sent(reader).length, 1, 'once a day');
+    await sendSummaries(day(32), 100);
+    assert.equal(sent(reader).length, 2);
+    assert.match(sent(reader)[1]!, /You have 1 update in LearnWise\n- Announcement: Third/);
+});
+
+test('calendar: deadlines and lesson times of your own active classes', async () => {
+    const cls = await joinedClass();
+    const t = api(teacher.cookie);
+    const schedules = [{ day: 'Monday', startTime: '09:00', endTime: '10:00' }];
+    await t.patch(`/api/classes/${cls.id}`, { schedules });
+    await makeAssignment(cls.id, { ...published, title: 'In month', dueAt: '2027-03-15T12:00:00.000Z' });
+    await makeAssignment(cls.id, { title: 'Draft', dueAt: '2027-03-16T12:00:00.000Z' });
+    await makeAssignment(cls.id, { ...published, title: 'Far away', dueAt: '2027-06-15T12:00:00.000Z' });
+    const see = async (cookie: string) => {
+        const { classes, deadlines } = (await api(cookie).get('/api/calendar/2027-03')).json.data;
+        return [classes.filter((c: any) => c.id === cls.id), deadlines.filter((d: any) => d.classId === cls.id).map((d: any) => d.title)];
+    };
+    assert.deepEqual(await see(student.cookie), [[{ id: cls.id, name: 'Section A', schedules }], ['In month']]);
+    assert.deepEqual((await see(teacher.cookie))[1], ['In month', 'Draft']);
+    const stranger = await createUser('stranger6', 'student');
+    assert.deepEqual(await see(stranger.cookie), [[], []]);
+    assert.equal((await api(student.cookie).get('/api/calendar/2027-13')).status, 404);
+    await t.patch(`/api/classes/${cls.id}`, { status: 'archived' });
+    assert.deepEqual(await see(student.cookie), [[], []]);
+});

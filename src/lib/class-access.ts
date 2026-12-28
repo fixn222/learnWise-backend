@@ -16,6 +16,12 @@ export const visibleTo = (currentUser: CurrentUser): SQL | undefined => {
     );
 };
 
+export const findClass = async (id: number, currentUser: CurrentUser) => {
+    const [row] = await db.select().from(classes).where(and(eq(classes.id, id), visibleTo(currentUser)));
+    if (!row) throw new HttpError(404, 'Class not found.');
+    return row;
+};
+
 /** Locks a class the current user may manage. Other people's classes look like they don't exist. */
 export const lockClass = async (tx: Tx, id: number, currentUser: CurrentUser) => {
     const [row] = await tx.select().from(classes).where(and(eq(classes.id, id), visibleTo(currentUser))).for('update');

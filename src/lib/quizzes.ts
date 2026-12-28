@@ -35,8 +35,8 @@ export const needsMarking = sql<boolean>`(${questions.type} = 'short_answer' and
 /**
  * Scores are worked out from the answers every time, so correcting a question re-marks everyone.
  */
-export const attemptScores = (where: SQL | undefined) =>
-    db
+export const attemptScores = (where: SQL | undefined, tx: Tx | typeof db = db) =>
+    tx
         .select({
             id: quizAttempts.id,
             quizId: quizAttempts.quizId,

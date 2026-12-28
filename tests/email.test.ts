@@ -34,6 +34,15 @@ test('sends through Resend with user text escaped', async (t) => {
     assert.ok(!body.html.includes('<img'));
 });
 
+test('a list is included in both versions of the email, escaped', async (t) => {
+    const mock = t.mock.method(globalThis, 'fetch', async () => Response.json({ id: '1' }));
+    await sendLinkEmail({ ...email, items: ['Graded: <Essay>', 'Two'], footer: 'Turn it off' });
+    const body = JSON.parse(String((mock.mock.calls[0]!.arguments as unknown as [string, RequestInit])[1].body));
+    assert.match(body.html, /<li>Graded: &#60;Essay&#62;<\/li><li>Two<\/li>/);
+    assert.ok(body.text.includes('- Graded: <Essay>\n- Two') && body.text.endsWith('Turn it off'));
+});
+
+
 test('reports why Resend refused', async (t) => {
     t.mock.method(globalThis, 'fetch', async () => Response.json({ message: 'Verify a domain' }, { status: 403 }));
     await assert.rejects(sendLinkEmail(email), /403.*Verify a domain/);

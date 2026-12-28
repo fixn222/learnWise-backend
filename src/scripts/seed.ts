@@ -4,7 +4,8 @@ import { eq, inArray } from 'drizzle-orm';
 import { env } from '../config/env';
 import { db, pool } from '../db';
 import {
-    account, assignments, classes, departments, enrollments, lessons, modules, questions, quizzes, subjects, user,
+    account, announcements, assignments, classes, departments, discussions, enrollments, lessons, modules, questions,
+    quizzes, replies, subjects, user,
 } from '../db/schema';
 import { auth } from '../lib/auth';
 
@@ -136,6 +137,29 @@ await db.transaction(async (tx) => {
                 content: '<p>This one is still a draft, so students can\'t see it.</p>',
             },
         ]);
+    }
+
+    if (demoClass && !(await tx.$count(announcements, eq(announcements.classId, demoClass.id)))) {
+        await tx.insert(announcements).values({
+            classId: demoClass.id,
+            authorId: need(userIds, 'teacher@learnwise.test'),
+            title: 'Welcome to the class',
+            content: 'Start with the first lesson, then try the quiz. Ask anything in Discussions.',
+        });
+        const [topic] = await tx
+            .insert(discussions)
+            .values({
+                classId: demoClass.id,
+                authorId: need(userIds, 'student@learnwise.test'),
+                title: 'Which editor should I use?',
+                content: 'Is there one you recommend for beginners?',
+            })
+            .returning({ id: discussions.id });
+        await tx.insert(replies).values({
+            discussionId: topic!.id,
+            authorId: need(userIds, 'teacher@learnwise.test'),
+            content: 'VS Code is free and works well. Any text editor is fine though.',
+        });
     }
 
     // An assignment and a quiz, unless the class already has some.
