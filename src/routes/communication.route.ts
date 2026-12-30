@@ -1,11 +1,13 @@
 import express from 'express';
-import { and, asc, count, desc, eq, inArray, isNotNull, ne, or } from 'drizzle-orm';
+import { and, asc, count, desc, eq, inArray, isNotNull, max, ne, or } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../db';
 import { announcements, classes, discussions, enrollments, replies, user } from '../db/schema';
 import { findClass, visibleTo, type CurrentUser, type Tx } from '../lib/class-access';
 import { HttpError, paginate, paginationSchema, parseId } from '../lib/http';
-import { correctNotifications, notify, notifyStudents, removeNotifications } from '../lib/notifications';
+import {
+    correctNotifications, forgetDeletedReplies, notify, notifyStudents, removeNotifications,
+} from '../lib/notifications';
 import { requireRole } from '../middleware/auth';
 
 const router = express.Router();
@@ -75,6 +77,7 @@ const lockAnnouncement = async (tx: Tx, id: number, currentUser: CurrentUser) =>
 router.patch('/announcements/:id', staff, async (req, res) => {
     const id = parseId(req.params.id);
     const body = postSchema.partial().parse(req.body);
+    if (Object.keys(body).length === 0) throw new HttpError(400, 'There is nothing to change.');
     const data = await db.transaction(async (tx) => {
         await lockAnnouncement(tx, id, req.user!);
         const [row] = await tx
@@ -298,14 +301,14 @@ const lockReply = async (tx: Tx, id: number, currentUser: CurrentUser) => {
     if (!reply) throw new HttpError(404, 'Reply not found.');
     const discussion = await lockDiscussion(tx, reply.discussionId, currentUser);
     requireOpen(discussion, currentUser);
-    return reply;
+    return { reply, discussion };
 };
 
 router.patch('/replies/:id', async (req, res) => {
     const id = parseId(req.params.id);
     const body = replySchema.parse(req.body);
     const data = await db.transaction(async (tx) => {
-        requireAuthor(await lockReply(tx, id, req.user!), req.user!);
+        requireAuthor((await lockReply(tx, id, req.user!)).reply, req.user!);
         const [row] = await tx.update(replies).set({ ...body, editedAt: new Date() }).where(eq(replies.id, id)).returning();
         if (!row) throw new HttpError(404, 'Reply not found.');
         return row;
@@ -317,11 +320,20 @@ router.delete('/replies/:id', async (req, res) => {
     const id = parseId(req.params.id);
     const currentUser = req.user!;
     await db.transaction(async (tx) => {
-        const reply = await lockReply(tx, id, currentUser);
+        const { reply, discussion } = await lockReply(tx, id, currentUser);
         if (!isStaff(currentUser) && reply.authorId !== currentUser.id) {
             throw new HttpError(403, 'You can only delete your own posts.');
         }
         await tx.delete(replies).where(eq(replies.id, id));
+        const [last] = await tx
+            .select({ at: max(replies.createdAt) })
+            .from(replies)
+            .where(eq(replies.discussionId, discussion.id));
+        await tx
+            .update(discussions)
+            .set({ lastPostAt: last?.at ?? discussion.createdAt })
+            .where(eq(discussions.id, discussion.id));
+        await forgetDeletedReplies(tx, discussion.id);
     });
     res.json({ data: { id } });
 });

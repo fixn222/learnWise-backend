@@ -202,6 +202,7 @@ router.patch('/assignments/:id/submission', student, async (req, res) => {
             .set({ content, ...(handIn ? { submittedAt: new Date() } : {}) })
             .where(eq(submissions.id, id))
             .returning({ content: submissions.content, submittedAt: submissions.submittedAt });
+        if (handIn) await removeNotifications(tx, ['assignment_due'], [assignmentId], req.user!.id);
         return row;
     });
 
@@ -333,6 +334,7 @@ router.patch('/assignments/:id/grades/:studentId', staff, async (req, res) => {
         const before = await lockSubmission(tx, assignmentId, studentId);
         await tx.update(submissions).set({ grade, feedback: body.feedback }).where(eq(submissions.id, before.id));
 
+        if (grade !== null) await removeNotifications(tx, ['assignment_due'], [assignmentId], studentId);
         if (grade === null) await removeNotifications(tx, ['assignment_grade'], [assignmentId], studentId);
         else if (grade !== before.grade || body.feedback !== before.feedback) {
             await notify(tx, [studentId], {

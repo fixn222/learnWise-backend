@@ -52,8 +52,9 @@ While the API runs, a job every hour reminds students of work due within 36 hour
 person at most one summary a day of what they haven't read. Everyone can turn that email off.
 
 `SUMMARY_DAILY_LIMIT` (70 by default) keeps the rest of Resend's free 100 emails a day for sign-ups
-and password resets. People who don't fit are first in line the next day. `SUMMARY_HOUR` and
-`SCHOOL_TIME_ZONE` set when summaries go out. If the server is asleep at that hour, they go out when
+and password resets. It counts emails per UTC day, like Resend does. Whoever was emailed longest ago
+goes first. `SUMMARY_HOUR` and `SCHOOL_TIME_ZONE` (a name such as `Europe/London`, not an offset) set
+when summaries go out. If the server is asleep at that hour, they go out when
 it next wakes up.
 
 ## Roles

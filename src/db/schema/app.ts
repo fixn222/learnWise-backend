@@ -1,6 +1,7 @@
 import {
     boolean,
     check,
+    date,
     integer,
     jsonb,
     numeric,
@@ -313,6 +314,12 @@ export const notifications = pgTable('notifications', {
     index('notifications_kind_ref_id_idx').on(table.kind, table.refId),
     index('notifications_class_id_idx').on(table.classId),
 ]);
+
+/** How many summary emails went out on each UTC day, because Resend's limit is per UTC day. */
+export const summaryDays = pgTable('summary_days', {
+    day: date('day').primaryKey(),
+    sent: integer('sent').default(0).notNull(),
+});
 
 export const departmentRelations = relations(departments, ({ many }) => ({ subjects: many(subjects) }));
 

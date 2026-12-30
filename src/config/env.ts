@@ -21,6 +21,8 @@ const isUploadThingToken = (value: string) => {
 };
 
 const isTimeZone = (value: string) => {
+    // Postgres reads offsets such as +05:30 the other way round, so only names are safe.
+    if (!/^[a-z]/i.test(value)) return false;
     try {
         new Intl.DateTimeFormat('en', { timeZone: value });
         return true;
@@ -47,7 +49,7 @@ const envSchema = z
         // Used for the daily summary email: when it's sent, and how deadlines in it are written.
         SCHOOL_TIME_ZONE: z.preprocess(
             (v) => (v === '' ? undefined : v),
-            z.string().refine(isTimeZone, 'must be a time zone name such as Europe/London').default('UTC')
+            z.string().refine(isTimeZone, 'must be a time zone name such as Europe/London, not an offset').default('UTC')
         ),
         SUMMARY_HOUR: number(7, 0, 23),
         // Resend's free plan allows 100 emails a day. The rest is kept for sign-ups and password resets.

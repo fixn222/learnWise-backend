@@ -1,5 +1,8 @@
-import { and, asc, eq, inArray, sql } from 'drizzle-orm';
-import { enrollments, notifications, type NotificationKind } from '../db/schema';
+import { and, asc, eq, inArray, isNotNull, notExists, notInArray, or, sql } from 'drizzle-orm';
+import { db } from '../db';
+import {
+    assignments, enrollments, notifications, quizAttempts, quizzes, replies, submissions, type NotificationKind,
+} from '../db/schema';
 import type { Tx } from './class-access';
 
 type News = {
@@ -45,11 +48,40 @@ export const notify = async (tx: Tx, userIds: string[], news: News) => {
         });
 };
 
+/** Students who have nothing left to do for this work: they handed it in, were graded, or started the quiz. */
+export const studentsDoneWith = (tx: Tx, kind: 'assignment' | 'quiz', id: number) =>
+    kind === 'assignment'
+        ? tx
+            .select({ id: submissions.studentId })
+            .from(submissions)
+            .where(and(
+                eq(submissions.assignmentId, id),
+                or(isNotNull(submissions.submittedAt), isNotNull(submissions.grade))
+            ))
+        : tx.select({ id: quizAttempts.studentId }).from(quizAttempts).where(eq(quizAttempts.quizId, id));
+
+/** Grades of work that's back in draft are kept, but not shown or emailed until it's published again. */
+export const isOpenable = () => and(
+    notExists(db.select({ one: sql`1` }).from(assignments).where(and(
+        eq(notifications.kind, 'assignment_grade'), eq(assignments.id, notifications.refId), eq(assignments.status, 'draft')
+    ))),
+    notExists(db.select({ one: sql`1` }).from(quizzes).where(and(
+        eq(notifications.kind, 'quiz_grade'), eq(quizzes.id, notifications.refId), eq(quizzes.status, 'draft')
+    )))
+);
+
 export const notifyStudents = async (tx: Tx, news: News) => {
+    const { kind, refId } = news;
     const students = await tx
         .select({ id: enrollments.studentId })
         .from(enrollments)
-        .where(eq(enrollments.classId, news.classId))
+        .where(and(
+            eq(enrollments.classId, news.classId),
+            // Work can be published a second time, after some have done it.
+            kind === 'assignment' || kind === 'quiz'
+                ? notInArray(enrollments.studentId, studentsDoneWith(tx, kind, refId))
+                : undefined
+        ))
         .orderBy(asc(enrollments.studentId));
     await notify(tx, students.map((student) => student.id), news);
 };
@@ -77,6 +109,23 @@ export const forgetClass = async (tx: Tx, classId: number, userId: string) => {
     await tx.delete(notifications).where(and(eq(notifications.classId, classId), eq(notifications.userId, userId)));
 };
 
+/** For an admin who gets another role, and can't open every class any more. */
+export const forgetAllClasses = async (tx: Tx, userId: string) => {
+    await tx.delete(notifications).where(eq(notifications.userId, userId));
+};
+
+/** After a reply is deleted: nobody should hear about replies when only their own are left. */
+export const forgetDeletedReplies = async (tx: Tx, discussionId: number) => {
+    await tx.delete(notifications).where(and(
+        eq(notifications.kind, 'reply'),
+        eq(notifications.refId, discussionId),
+        notExists(tx.select({ one: sql`1` }).from(replies).where(and(
+            eq(replies.discussionId, discussionId),
+            sql`${replies.authorId} is distinct from ${notifications.userId}`
+        )))
+    ));
+};
+
 type WorkState = { id: number; title: string; status: 'draft' | 'published'; dueAt?: Date | null };
 
 /** Tells students when a lesson, assignment or quiz is published, and keeps that up to date. */
@@ -85,14 +134,15 @@ export const workChanged = async (
 ) => {
     const reminder: NotificationKind[] = kind === 'lesson' ? [] : [`${kind}_due`];
     const grade: NotificationKind[] = kind === 'lesson' ? [] : [`${kind}_grade`];
+    if (before.title !== after.title) {
+        await correctNotifications(tx, [kind, ...reminder, ...grade], after.id, { title: after.title });
+    }
     if (before.status === 'draft' && after.status === 'published') {
         await notifyStudents(tx, { kind, refId: after.id, classId, title: after.title, dueAt: after.dueAt ?? null });
     } else if (before.status === 'published' && after.status === 'draft') {
-        await removeNotifications(tx, [kind, ...reminder, ...grade], [after.id]);
+        // Grades stay, hidden by isOpenable, so nobody misses theirs when this is published again.
+        await removeNotifications(tx, [kind, ...reminder], [after.id]);
     } else if (after.status === 'published') {
-        if (before.title !== after.title) {
-            await correctNotifications(tx, [kind, ...reminder, ...grade], after.id, { title: after.title });
-        }
         if (before.dueAt?.getTime() !== after.dueAt?.getTime()) {
             await correctNotifications(tx, [kind], after.id, { dueAt: after.dueAt ?? null });
             // They get a new reminder when the new deadline is near.

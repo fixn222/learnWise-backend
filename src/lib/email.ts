@@ -12,10 +12,16 @@ type LinkEmail = {
     footer?: string;
 };
 
-/** Resend's status code tells callers whether trying again later makes sense. */
+/** Resend refused the email, so it certainly wasn't sent. */
 export class EmailError extends Error {
-    constructor(public status: number, message: string) {
+    constructor(public status: number, message: string, public code?: string) {
         super(message);
+    }
+
+    /** Whether only this email is the problem, so emails to other people can still work. */
+    get isAboutThisEmail() {
+        const isAboutSender = this.code === 'invalid_from_address' || /`from`|\bfrom (address|field)/i.test(this.message);
+        return (this.status === 400 || this.status === 422) && !isAboutSender;
     }
 }
 
@@ -32,8 +38,8 @@ const sendWithResend = async (message: Message) => {
     });
 
     if (!res.ok) {
-        const body = (await res.json().catch(() => null)) as { message?: string } | null;
-        throw new EmailError(res.status, `Resend refused the email (${res.status}): ${body?.message ?? res.statusText}`);
+        const body = (await res.json().catch(() => null)) as { message?: string; name?: string } | null;
+        throw new EmailError(res.status, `Resend refused the email (${res.status}): ${body?.message ?? res.statusText}`, body?.name);
     }
 };
 

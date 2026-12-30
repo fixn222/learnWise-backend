@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { test } from 'node:test';
+import { promisify } from 'node:util';
 
 Object.assign(process.env, {
     NODE_ENV: 'test',
@@ -46,4 +48,15 @@ test('a list is included in both versions of the email, escaped', async (t) => {
 test('reports why Resend refused', async (t) => {
     t.mock.method(globalThis, 'fetch', async () => Response.json({ message: 'Verify a domain' }, { status: 403 }));
     await assert.rejects(sendLinkEmail(email), /403.*Verify a domain/);
+});
+
+test('the school time zone must be a name, because Postgres reads offsets the other way round', async () => {
+    const load = (SCHOOL_TIME_ZONE: string) => promisify(execFile)(
+        process.execPath, ['--import', 'tsx', 'src/config/env.ts'], { env: { ...process.env, SCHOOL_TIME_ZONE } }
+    );
+    await Promise.all([
+        load('Asia/Kolkata'),
+        assert.rejects(load('+05:30'), /SCHOOL_TIME_ZONE: must be a time zone name/),
+        assert.rejects(load('Nowhere/Land'), /SCHOOL_TIME_ZONE: must be a time zone name/),
+    ]);
 });
