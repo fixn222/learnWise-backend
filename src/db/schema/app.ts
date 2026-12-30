@@ -17,6 +17,7 @@ import {
 import {relations, sql} from "drizzle-orm";
 import {user} from "./auth.js";
 
+export const courseLevelEnum = pgEnum('course_level', ['beginner', 'intermediate', 'advanced']);
 export const classStatusEnum = pgEnum('class_status', ['active', 'inactive', 'archived']);
 
 const timestamps = {
@@ -53,6 +54,10 @@ export const classes = pgTable('classes', {
     description: text('description'),
     capacity: integer('capacity').default(50).notNull(),
     status: classStatusEnum('status').default('active').notNull(),
+    // In the public catalogue since then. Empty means hidden.
+    publishedAt: timestamp('published_at', { withTimezone: true }),
+    level: courseLevelEnum('level').default('beginner').notNull(),
+    estimatedHours: integer('estimated_hours'),
     schedules: jsonb('schedules').$type<any[]>().default([]).notNull(),
     ...timestamps
 }, (table) => [

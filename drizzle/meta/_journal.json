@@ -43,6 +43,13 @@
       "when": 1798633080994,
       "tag": "0005_summary_days",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1798636272364,
+      "tag": "0006_open_courses",
+      "breakpoints": true
     }
   ]
 }

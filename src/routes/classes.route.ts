@@ -1,13 +1,15 @@
 import express, { type Request, type Response } from 'express';
 import { randomInt } from 'node:crypto';
-import { and, asc, count, desc, eq, getTableColumns, ilike, or } from 'drizzle-orm';
+import { and, asc, count, desc, eq, getTableColumns, ilike, inArray, or } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../db';
-import { classes, classStatusEnum, departments, enrollments, subjects, user } from '../db/schema';
+import {
+    classes, classStatusEnum, courseLevelEnum, departments, enrollments, lessons, modules, subjects, user,
+} from '../db/schema';
 import { filesInClassAssignments } from '../lib/assignments';
-import { lockClass, visibleTo, type CurrentUser, type Tx } from '../lib/class-access';
+import { lockClass, lockStudent, visibleTo, type CurrentUser, type Tx } from '../lib/class-access';
 import { contains, HttpError, paginate, paginationSchema, parseId, searchSchema } from '../lib/http';
-import { completedLessonCount, filesInClass, publishedLessonCount } from '../lib/lessons';
+import { completedLessonCount, filesInClass, nextLessonId, publishedLessonCount } from '../lib/lessons';
 import { forgetClass } from '../lib/notifications';
 import { removeStoredFiles, storePublicImage } from '../lib/storage';
 import { readFile, receiveFile } from '../lib/uploads';
@@ -26,7 +28,10 @@ const bodySchema = z.object({
     description: z.string().trim().min(5).max(5000),
     subjectId: idSchema,
     teacherId: z.string().min(1).optional(),
-    capacity: z.number().int().min(1).max(10_000),
+    // Only limits joining by invite code. Published courses are open to everyone.
+    capacity: z.number().int().min(1).max(10_000).optional(),
+    level: z.enum(courseLevelEnum.enumValues).optional(),
+    estimatedHours: z.number().int().min(1).max(1000).nullish(),
     status: z.enum(classStatusEnum.enumValues).optional(),
     bannerUrl: z.url({ protocol: /^https$/ }).max(2000).nullish(),
     schedules: z
@@ -38,6 +43,8 @@ const bodySchema = z.object({
         .max(30)
         .optional(),
 });
+
+const updateSchema = bodySchema.partial().extend({ published: z.boolean().optional() });
 
 const listQuery = paginationSchema.extend({
     search: searchSchema,
@@ -63,7 +70,10 @@ const selectClasses = (currentUser: CurrentUser) => {
             studentCount: db.$count(enrollments, eq(enrollments.classId, classes.id)),
             lessonCount: publishedLessonCount(classes.id),
             ...(currentUser.role === 'student'
-                ? { completedCount: completedLessonCount(classes.id, currentUser.id) }
+                ? {
+                    completedCount: completedLessonCount(classes.id, currentUser.id),
+                    nextLessonId: nextLessonId(classes.id, currentUser.id),
+                }
                 : {}),
         })
         .from(classes)
@@ -83,7 +93,7 @@ const requireTeacher = async (tx: Tx, id: string) => {
     const [teacher] = await tx
         .select({ id: user.id })
         .from(user)
-        .where(and(eq(user.id, id), eq(user.role, 'teacher')))
+        .where(and(eq(user.id, id), inArray(user.role, ['teacher', 'admin'])))
         .for('share');
     if (!teacher) throw new HttpError(400, 'teacherId: That user is not a teacher.');
 };
@@ -130,9 +140,8 @@ router.post('/', staff, async (req, res) => {
     const body = bodySchema.parse(req.body);
     const currentUser = req.user!;
 
-    // Teachers create classes for themselves; admins choose the teacher.
-    const teacherId = currentUser.role === 'teacher' ? currentUser.id : body.teacherId;
-    if (!teacherId) throw new HttpError(400, 'teacherId: Choose a teacher.');
+    // Everyone creates courses for themselves, but admins can choose someone else.
+    const teacherId = (currentUser.role === 'admin' && body.teacherId) || currentUser.id;
 
     const data = await db.transaction(async (tx) => {
         await requireSubject(tx, body.subjectId);
@@ -161,13 +170,7 @@ router.post('/join', requireRole('student'), async (req, res) => {
     const studentId = req.user!.id;
 
     const data = await db.transaction(async (tx) => {
-        // Checked again under a lock, in case an admin is changing this person's role.
-        const [student] = await tx
-            .select({ id: user.id })
-            .from(user)
-            .where(and(eq(user.id, studentId), eq(user.role, 'student')))
-            .for('share');
-        if (!student) throw new HttpError(403, 'Only students can join classes.');
+        await lockStudent(tx, studentId);
 
         // The lock makes simultaneous joins queue up, so a class can't go over capacity.
         const [target] = await tx.select().from(classes).where(eq(classes.inviteCode, inviteCode)).for('update');
@@ -198,8 +201,11 @@ router.get('/:id', async (req, res) => {
 
 router.patch('/:id', staff, async (req, res) => {
     const id = parseId(req.params.id);
-    const { teacherId, ...changes } = bodySchema.partial().parse(req.body);
+    const { teacherId, published, ...changes } = updateSchema.parse(req.body);
     const currentUser = req.user!;
+    if (published !== undefined && currentUser.role !== 'admin') {
+        throw new HttpError(403, 'Only admins can publish or hide a course.');
+    }
 
     const data = await db.transaction(async (tx) => {
         // Only admins can hand a class to someone else. Users are locked before classes, as in /join.
@@ -216,9 +222,24 @@ router.patch('/:id', staff, async (req, res) => {
             }
         }
 
+        if (published) {
+            const [ready] = await tx
+                .select({ id: lessons.id })
+                .from(lessons)
+                .innerJoin(modules, eq(lessons.moduleId, modules.id))
+                .where(and(eq(modules.classId, id), eq(lessons.status, 'published')))
+                .limit(1);
+            if (!ready) throw new HttpError(409, 'Publish at least one lesson first.');
+        }
+
         const [row] = await tx
             .update(classes)
-            .set({ ...changes, ...(newTeacherId ? { teacherId: newTeacherId } : {}) })
+            .set({
+                ...changes,
+                ...(newTeacherId ? { teacherId: newTeacherId } : {}),
+                // Publishing twice keeps the first date, so the course doesn't jump up the list.
+                ...(published === undefined ? {} : { publishedAt: published ? before.publishedAt ?? new Date() : null }),
+            })
             .where(eq(classes.id, id))
             .returning();
         if (row!.teacherId !== before.teacherId) await forgetClass(tx, id, before.teacherId);

@@ -20,6 +20,12 @@ Check your setup with:
 
     npm run email:test -- you@example.com
 
+## Courses
+
+A course is a class that an admin has published. Anyone can see its description and lesson titles, and
+anyone with an account can enrol. Lessons, files and quizzes still need enrolment. Hiding a course takes
+it out of the catalogue, but people who already joined keep it.
+
 ## Lesson files
 
 Teachers can attach PDFs, images, Office files, text files and zips up to 10 MB. Files are only
@@ -75,6 +81,9 @@ Errors are always `{ error, message, details? }`.
 | `/api/auth/*` | anyone (Better Auth) |
 | `GET /api/departments`, `GET /api/subjects` (and `/:id`) | signed in |
 | `POST`, `PATCH`, `DELETE` on departments and subjects | admin |
+| `GET /api/courses` (with `search`, `categoryId`, `level`), `/api/courses/categories`, `/api/courses/:id` | anyone; only published courses |
+| `POST /api/courses/:id/enrolment` | student |
+| `PATCH /api/classes/:id` with `{ published }` (adds to or removes from the catalogue) | admin |
 | `GET /api/classes` (and `/:id`) | admins see all, teachers their own, students the ones they joined |
 | `POST /api/classes`, `PATCH /api/classes/:id` | admin, or the class's teacher |
 | `DELETE /api/classes/:id` | admin |

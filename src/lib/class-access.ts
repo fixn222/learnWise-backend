@@ -1,6 +1,6 @@
 import { and, eq, inArray, type SQL } from 'drizzle-orm';
 import { db } from '../db';
-import { classes, enrollments } from '../db/schema';
+import { classes, enrollments, user } from '../db/schema';
 import { HttpError } from './http';
 
 export type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
@@ -14,6 +14,16 @@ export const visibleTo = (currentUser: CurrentUser): SQL | undefined => {
         classes.id,
         db.select({ id: enrollments.classId }).from(enrollments).where(eq(enrollments.studentId, currentUser.id))
     );
+};
+
+/** Checks again that someone may join, in case an admin is changing their role right now. */
+export const lockStudent = async (tx: Tx, id: string) => {
+    const [student] = await tx
+        .select({ id: user.id })
+        .from(user)
+        .where(and(eq(user.id, id), eq(user.role, 'student')))
+        .for('share');
+    if (!student) throw new HttpError(403, 'Only learners can join courses.');
 };
 
 export const findClass = async (id: number, currentUser: CurrentUser) => {
