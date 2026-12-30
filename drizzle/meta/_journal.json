@@ -29,6 +29,20 @@
       "when": 1798406110592,
       "tag": "0003_assignments_and_quizzes",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1798410514933,
+      "tag": "0004_communication",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1798633080994,
+      "tag": "0005_summary_days",
+      "breakpoints": true
     }
   ]
 }

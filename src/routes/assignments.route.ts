@@ -10,6 +10,7 @@ import { lockClass, type Tx } from '../lib/class-access';
 import { MAX_FILE_BYTES } from '../lib/file-types';
 import { HttpError, parseId } from '../lib/http';
 import { cleanLessonHtml } from '../lib/lesson-content';
+import { notify, removeNotifications, workChanged } from '../lib/notifications';
 import { removeStoredFiles } from '../lib/storage';
 import { receiveFile, saveUpload, sendFile } from '../lib/uploads';
 import { requireRole } from '../middleware/auth';
@@ -91,7 +92,7 @@ router.patch('/assignments/:id', staff, async (req, res) => {
     const body = assignmentSchema.parse(req.body);
 
     const data = await db.transaction(async (tx) => {
-        await lockAssignment(tx, id, req.user!);
+        const before = await lockAssignment(tx, id, req.user!);
         if (body.points) {
             const [best] = await tx
                 .select({ grade: max(submissions.grade) })
@@ -102,6 +103,7 @@ router.patch('/assignments/:id', staff, async (req, res) => {
             }
         }
         const [row] = await tx.update(assignments).set(body).where(eq(assignments.id, id)).returning();
+        await workChanged(tx, 'assignment', before.classId, before, row!);
         return row;
     });
 
@@ -114,6 +116,7 @@ router.delete('/assignments/:id', staff, async (req, res) => {
     const { data, files } = await db.transaction(async (tx) => {
         const data = await lockAssignment(tx, id, req.user!);
         const files = await filesInAssignment(tx, id);
+        await removeNotifications(tx, ['assignment', 'assignment_due', 'assignment_grade'], [id]);
         await tx.delete(assignments).where(eq(assignments.id, id));
         return { data, files };
     });
@@ -199,6 +202,7 @@ router.patch('/assignments/:id/submission', student, async (req, res) => {
             .set({ content, ...(handIn ? { submittedAt: new Date() } : {}) })
             .where(eq(submissions.id, id))
             .returning({ content: submissions.content, submittedAt: submissions.submittedAt });
+        if (handIn) await removeNotifications(tx, ['assignment_due'], [assignmentId], req.user!.id);
         return row;
     });
 
@@ -327,8 +331,16 @@ router.patch('/assignments/:id/grades/:studentId', staff, async (req, res) => {
         const enrolled = and(eq(enrollments.classId, assignment.classId), eq(enrollments.studentId, studentId));
         if (!(await tx.$count(enrollments, enrolled))) throw new HttpError(404, "That student isn't in this class.");
 
-        const { id } = await lockSubmission(tx, assignmentId, studentId);
-        await tx.update(submissions).set({ grade, feedback: body.feedback }).where(eq(submissions.id, id));
+        const before = await lockSubmission(tx, assignmentId, studentId);
+        await tx.update(submissions).set({ grade, feedback: body.feedback }).where(eq(submissions.id, before.id));
+
+        if (grade !== null) await removeNotifications(tx, ['assignment_due'], [assignmentId], studentId);
+        if (grade === null) await removeNotifications(tx, ['assignment_grade'], [assignmentId], studentId);
+        else if (grade !== before.grade || body.feedback !== before.feedback) {
+            await notify(tx, [studentId], {
+                kind: 'assignment_grade', refId: assignmentId, classId: assignment.classId, title: assignment.title,
+            });
+        }
         return { id: studentId, grade, feedback: body.feedback };
     });
 

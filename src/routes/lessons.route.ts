@@ -8,6 +8,7 @@ import { MAX_FILE_BYTES } from '../lib/file-types';
 import { HttpError, orderSchema, parseId, requireSameItems } from '../lib/http';
 import { cleanLessonHtml, parseVideoUrl } from '../lib/lesson-content';
 import { filesInLesson, filesInModule, findLesson, lockLesson, lockModule } from '../lib/lessons';
+import { removeNotifications, workChanged } from '../lib/notifications';
 import { removeStoredFiles } from '../lib/storage';
 import { receiveFile, saveUpload, sendFile } from '../lib/uploads';
 import { requireRole } from '../middleware/auth';
@@ -143,6 +144,8 @@ router.delete('/modules/:id', staff, async (req, res) => {
     const { data, files } = await db.transaction(async (tx) => {
         const data = await lockModule(tx, id, req.user!);
         const files = await filesInModule(tx, id);
+        const inside = await tx.select({ id: lessons.id }).from(lessons).where(eq(lessons.moduleId, id));
+        await removeNotifications(tx, ['lesson'], inside.map((lesson) => lesson.id));
         await tx.delete(modules).where(eq(modules.id, id));
         return { data, files };
     });
@@ -214,8 +217,10 @@ router.patch('/lessons/:id', staff, async (req, res) => {
     const body = lessonSchema.parse(req.body);
 
     const data = await db.transaction(async (tx) => {
-        await lockLesson(tx, id, req.user!);
+        const before = await lockLesson(tx, id, req.user!);
         const [row] = await tx.update(lessons).set(body).where(eq(lessons.id, id)).returning();
+        const [module] = await tx.select().from(modules).where(eq(modules.id, before.moduleId));
+        await workChanged(tx, 'lesson', module!.classId, before, row!);
         return row;
     });
 
@@ -228,6 +233,7 @@ router.delete('/lessons/:id', staff, async (req, res) => {
     const { data, files } = await db.transaction(async (tx) => {
         const data = await lockLesson(tx, id, req.user!);
         const files = await filesInLesson(tx, id);
+        await removeNotifications(tx, ['lesson'], [id]);
         await tx.delete(lessons).where(eq(lessons.id, id));
         return { data, files };
     });

@@ -1,6 +1,7 @@
 import {
     boolean,
     check,
+    date,
     integer,
     jsonb,
     numeric,
@@ -245,6 +246,81 @@ export const attemptAnswers = pgTable('attempt_answers', {
     index('attempt_answers_question_id_idx').on(table.questionId),
 ]);
 
+// ---- Communication ----
+
+// People can delete their account without tearing holes in a conversation, so their posts stay.
+const author = () => text('author_id').references(() => user.id, { onDelete: 'set null' });
+
+export const announcements = pgTable('announcements', {
+    id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
+    classId: integer('class_id').notNull().references(() => classes.id, { onDelete: 'cascade' }),
+    authorId: author(),
+    title: varchar('title', {length: 255}).notNull(),
+    // Plain text, like everything people post in discussions.
+    content: text('content').notNull(),
+    createdAt: time('created_at').defaultNow().notNull(),
+    editedAt: time('edited_at'),
+}, (table) => [
+    index('announcements_class_id_idx').on(table.classId),
+]);
+
+export const discussions = pgTable('discussions', {
+    id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
+    classId: integer('class_id').notNull().references(() => classes.id, { onDelete: 'cascade' }),
+    authorId: author(),
+    title: varchar('title', {length: 255}).notNull(),
+    content: text('content').notNull(),
+    // Only staff can post in a locked discussion.
+    locked: boolean('locked').default(false).notNull(),
+    createdAt: time('created_at').defaultNow().notNull(),
+    editedAt: time('edited_at'),
+    lastPostAt: time('last_post_at').defaultNow().notNull(),
+}, (table) => [
+    index('discussions_class_id_idx').on(table.classId),
+]);
+
+export const replies = pgTable('replies', {
+    id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
+    discussionId: integer('discussion_id').notNull().references(() => discussions.id, { onDelete: 'cascade' }),
+    authorId: author(),
+    content: text('content').notNull(),
+    createdAt: time('created_at').defaultNow().notNull(),
+    editedAt: time('edited_at'),
+}, (table) => [
+    index('replies_discussion_id_idx').on(table.discussionId),
+]);
+
+export const notificationKindEnum = pgEnum('notification_kind', [
+    'announcement', 'lesson', 'assignment', 'quiz', 'assignment_grade', 'quiz_grade',
+    'assignment_due', 'quiz_due', 'discussion', 'reply',
+]);
+
+/** One thing to tell one person. See lib/notifications.ts. */
+export const notifications = pgTable('notifications', {
+    id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
+    userId: text('user_id').notNull().references(() => user.id, { onDelete: 'cascade' }),
+    classId: integer('class_id').notNull().references(() => classes.id, { onDelete: 'cascade' }),
+    kind: notificationKindEnum('kind').notNull(),
+    // The id of the lesson, quiz, discussion and so on. Which table it's in depends on the kind.
+    refId: integer('ref_id').notNull(),
+    title: varchar('title', {length: 255}).notNull(),
+    dueAt: time('due_at'),
+    createdAt: time('created_at').defaultNow().notNull(),
+    readAt: time('read_at'),
+    emailedAt: time('emailed_at'),
+}, (table) => [
+    unique('notifications_user_id_kind_ref_id_unique').on(table.userId, table.kind, table.refId),
+    index('notifications_user_id_created_at_idx').on(table.userId, table.createdAt),
+    index('notifications_kind_ref_id_idx').on(table.kind, table.refId),
+    index('notifications_class_id_idx').on(table.classId),
+]);
+
+/** How many summary emails went out on each UTC day, because Resend's limit is per UTC day. */
+export const summaryDays = pgTable('summary_days', {
+    day: date('day').primaryKey(),
+    sent: integer('sent').default(0).notNull(),
+});
+
 export const departmentRelations = relations(departments, ({ many }) => ({ subjects: many(subjects) }));
 
 export const subjectsRelations = relations(subjects, ({ one, many }) => ({
@@ -298,3 +374,4 @@ export type Submission = typeof submissions.$inferSelect;
 export type Quiz = typeof quizzes.$inferSelect;
 export type Question = typeof questions.$inferSelect;
 export type QuizAttempt = typeof quizAttempts.$inferSelect;
+export type NotificationKind = (typeof notificationKindEnum.enumValues)[number];

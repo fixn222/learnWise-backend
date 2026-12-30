@@ -16,6 +16,9 @@ export const user = pgTable("user", {
     image: text("image"),
     role: roleEnum("role").default("student").notNull(),
     imageCldPubId: text("image_cld_pub_id"),
+    // Whether to email a daily summary of unread notifications, and when that last happened.
+    emailSummary: boolean("email_summary").default(true).notNull(),
+    summarySentAt: timestamp("summary_sent_at", { withTimezone: true }),
     ...timestamps
 });
 

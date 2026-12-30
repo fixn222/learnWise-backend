@@ -45,6 +45,18 @@ To upload a file, send its bytes as `application/octet-stream` with the URL-enco
   no attempts left.
 - Averages only count work that has been graded, weighted by points.
 
+## Notifications
+
+Publishing work, grading, announcements and discussions save a notification in the same transaction.
+While the API runs, a job every hour reminds students of work due within 36 hours and emails each
+person at most one summary a day of what they haven't read. Everyone can turn that email off.
+
+`SUMMARY_DAILY_LIMIT` (70 by default) keeps the rest of Resend's free 100 emails a day for sign-ups
+and password resets. It counts emails per UTC day, like Resend does. Whoever was emailed longest ago
+goes first. `SUMMARY_HOUR` and `SCHOOL_TIME_ZONE` (a name such as `Europe/London`, not an offset) set
+when summaries go out. If the server is asleep at that hour, they go out when
+it next wakes up.
+
 ## Roles
 
 Everyone signs up as a student. To make the first admin, sign up in the app, then run:
@@ -95,6 +107,15 @@ Errors are always `{ error, message, details? }`.
 | `GET /api/quizzes/:id/attempts`, `PATCH /api/attempts/:id/marks`, `DELETE /api/attempts/:id` | admin, or the class's teacher |
 | `GET /api/classes/:id/grades` | staff get the whole class, students only themselves |
 | `GET /api/classes/:id/grades.csv` | admin, or the class's teacher |
+| `GET /api/classes/:id/announcements` | people in the class |
+| `POST /api/classes/:id/announcements`, `PATCH` and `DELETE /api/announcements/:id` | admin, or the class's teacher |
+| `GET` and `POST /api/classes/:id/discussions`, `GET /api/discussions/:id` | people in the class |
+| `GET` and `POST /api/discussions/:id/replies` | people in the class; students can't post once it's locked |
+| `PATCH /api/discussions/:id`, `PATCH /api/replies/:id` | the author; staff can also set `locked` on a discussion |
+| `DELETE /api/discussions/:id`, `DELETE /api/replies/:id` | the author, or the class's staff; students can't delete a discussion with replies |
+| `GET /api/notifications` (and `/unread`), `POST /api/notifications/read` with `{ ids }`, or `{}` for all | signed in, own only |
+| `GET` and `PATCH /api/settings/notifications` with `{ emailSummary }` | signed in, own only |
+| `GET /api/calendar/:month` such as `2026-12` | signed in; deadlines and lesson times of your classes |
 | `/api/users` (list, invite, edit, delete) | admin |
 
 ## Tests

@@ -20,6 +20,20 @@ const isUploadThingToken = (value: string) => {
     }
 };
 
+const isTimeZone = (value: string) => {
+    // Postgres reads offsets such as +05:30 the other way round, so only names are safe.
+    if (!/^[a-z]/i.test(value)) return false;
+    try {
+        new Intl.DateTimeFormat('en', { timeZone: value });
+        return true;
+    } catch {
+        return false;
+    }
+};
+
+const number = (fallback: number, min: number, max: number) =>
+    z.preprocess((v) => (v === '' ? undefined : v), z.coerce.number().int().min(min).max(max).default(fallback));
+
 const envSchema = z
     .object({
         NODE_ENV: z.string().default('development'),
@@ -32,6 +46,14 @@ const envSchema = z
         // Without it, email links are printed in the terminal (development only).
         RESEND_API_KEY: optional,
         EMAIL_FROM: optional,
+        // Used for the daily summary email: when it's sent, and how deadlines in it are written.
+        SCHOOL_TIME_ZONE: z.preprocess(
+            (v) => (v === '' ? undefined : v),
+            z.string().refine(isTimeZone, 'must be a time zone name such as Europe/London, not an offset').default('UTC')
+        ),
+        SUMMARY_HOUR: number(7, 0, 23),
+        // Resend's free plan allows 100 emails a day. The rest is kept for sign-ups and password resets.
+        SUMMARY_DAILY_LIMIT: number(70, 0, 1_000_000),
         // Without it, lesson files are kept in ./uploads (development only) and banners are off.
         UPLOADTHING_TOKEN: z.preprocess(
             (v) => (v === '' ? undefined : v),

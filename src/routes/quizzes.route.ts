@@ -1,6 +1,6 @@
 import express from 'express';
 import { randomInt } from 'node:crypto';
-import { and, asc, count, desc, eq, ilike, inArray, max, sum } from 'drizzle-orm';
+import { and, asc, count, desc, eq, exists, ilike, inArray, max, sql, sum } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../db';
 import {
@@ -12,6 +12,7 @@ import {
     contains, HttpError, orderSchema, paginate, paginationSchema, parseId, requireSameItems, searchSchema,
 } from '../lib/http';
 import { cleanLessonHtml } from '../lib/lesson-content';
+import { notify, removeNotifications, workChanged } from '../lib/notifications';
 import {
     attemptScores, awardedPoints, findAttempt, findQuiz, hasAttempts, isClosed, isFinished,
     lockAttempt, lockQuiz, mayShowAnswers, needsMarking, requireNoAttempts, saveAnswers,
@@ -139,11 +140,16 @@ router.patch('/quizzes/:id', staff, async (req, res) => {
     const body = quizSchema.parse(req.body);
 
     const data = await db.transaction(async (tx) => {
-        await lockQuiz(tx, id, req.user!);
+        const before = await lockQuiz(tx, id, req.user!);
         if (body.status === 'published' && !(await tx.$count(questions, eq(questions.quizId, id)))) {
             throw new HttpError(409, 'Add a question before publishing this quiz.');
         }
         const [row] = await tx.update(quizzes).set(body).where(eq(quizzes.id, id)).returning();
+        await workChanged(
+            tx, 'quiz', before.classId,
+            { ...before, dueAt: before.closesAt },
+            { ...row!, dueAt: row!.closesAt }
+        );
         return row;
     });
 
@@ -154,6 +160,7 @@ router.delete('/quizzes/:id', staff, async (req, res) => {
     const id = parseId(req.params.id);
     const data = await db.transaction(async (tx) => {
         const quiz = await lockQuiz(tx, id, req.user!);
+        await removeNotifications(tx, ['quiz', 'quiz_due', 'quiz_grade'], [id]);
         await tx.delete(quizzes).where(eq(quizzes.id, id));
         return quiz;
     });
@@ -349,6 +356,7 @@ router.post('/quizzes/:id/attempts', student, async (req, res) => {
                 deadline: deadline === Infinity ? null : new Date(deadline),
             })
             .returning({ id: quizAttempts.id });
+        await removeNotifications(tx, ['quiz_due'], [quizId], studentId);
         return row!;
     });
 
@@ -490,6 +498,11 @@ router.patch('/attempts/:id/marks', staff, async (req, res) => {
     await db.transaction(async (tx) => {
         const locked = await lockAttempt(tx, attempt.id);
         if (!isFinished(locked)) throw new HttpError(409, 'This attempt is still in progress.');
+        const saved = await tx.select().from(attemptAnswers).where(eq(attemptAnswers.attemptId, locked.id));
+        const oldPoints = new Map(saved.map((answer) => [answer.questionId, answer.points]));
+        const [before] = await attemptScores(eq(quizAttempts.id, locked.id), tx);
+        // The first time everything is marked is news, and so is a different mark after that.
+        let isNews = before!.toMark > 0;
         for (const mark of marks) {
             const [question] = await tx
                 .select()
@@ -500,6 +513,7 @@ router.patch('/attempts/:id/marks', staff, async (req, res) => {
                 throw new HttpError(400, `That question is worth ${question.points} points.`);
             }
             const points = Math.round(mark.points * 100) / 100;
+            if (points !== (oldPoints.get(question.id) ?? 0)) isNews = true;
             await tx
                 .insert(attemptAnswers)
                 .values({ attemptId: locked.id, questionId: question.id, points })
@@ -508,6 +522,21 @@ router.patch('/attempts/:id/marks', staff, async (req, res) => {
                     set: { points },
                 });
         }
+
+        const [score] = await attemptScores(eq(quizAttempts.id, locked.id), tx);
+        if (!isNews || score!.toMark > 0) return;
+        const [quiz] = await tx.select().from(quizzes).where(eq(quizzes.id, locked.quizId));
+        // Locked, so someone who leaves right now is forgotten after this and not before.
+        const [enrolled] = await tx
+            .select({ id: enrollments.studentId })
+            .from(enrollments)
+            .where(and(eq(enrollments.classId, quiz!.classId), eq(enrollments.studentId, locked.studentId)))
+            .for('share');
+        if (enrolled) {
+            await notify(tx, [locked.studentId], {
+                kind: 'quiz_grade', refId: quiz!.id, classId: quiz!.classId, title: quiz!.title,
+            });
+        }
     });
     res.json({ data: { id: attempt.id } });
 });
@@ -515,7 +544,19 @@ router.patch('/attempts/:id/marks', staff, async (req, res) => {
 // Gives a student their attempt back, for example after a computer problem.
 router.delete('/attempts/:id', staff, async (req, res) => {
     const { attempt } = await findAttempt(parseId(req.params.id), req.user!);
-    await db.delete(quizAttempts).where(eq(quizAttempts.id, attempt.id));
+    await db.transaction(async (tx) => {
+        await tx.delete(quizAttempts).where(eq(quizAttempts.id, attempt.id));
+        // The same notification can also be about another attempt that the teacher has marked.
+        const others = await attemptScores(and(
+            eq(quizAttempts.quizId, attempt.quizId), eq(quizAttempts.studentId, attempt.studentId),
+            exists(tx.select({ one: sql`1` }).from(sql`${attemptAnswers} as marked`).where(
+                sql`marked.attempt_id = ${quizAttempts.id} and marked.points is not null`
+            ))
+        ), tx);
+        if (!others.some((other) => other.toMark === 0)) {
+            await removeNotifications(tx, ['quiz_grade'], [attempt.quizId], attempt.studentId);
+        }
+    });
     res.json({ data: { id: attempt.id } });
 });
 

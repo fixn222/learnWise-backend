@@ -8,6 +8,7 @@ import { filesInClassAssignments } from '../lib/assignments';
 import { lockClass, visibleTo, type CurrentUser, type Tx } from '../lib/class-access';
 import { contains, HttpError, paginate, paginationSchema, parseId, searchSchema } from '../lib/http';
 import { completedLessonCount, filesInClass, publishedLessonCount } from '../lib/lessons';
+import { forgetClass } from '../lib/notifications';
 import { removeStoredFiles, storePublicImage } from '../lib/storage';
 import { readFile, receiveFile } from '../lib/uploads';
 import { requireRole } from '../middleware/auth';
@@ -205,7 +206,7 @@ router.patch('/:id', staff, async (req, res) => {
         const newTeacherId = currentUser.role === 'admin' ? teacherId : undefined;
         if (newTeacherId) await requireTeacher(tx, newTeacherId);
 
-        await lockClass(tx, id, currentUser);
+        const before = await lockClass(tx, id, currentUser);
         if (changes.subjectId) await requireSubject(tx, changes.subjectId);
 
         if (changes.capacity) {
@@ -220,6 +221,7 @@ router.patch('/:id', staff, async (req, res) => {
             .set({ ...changes, ...(newTeacherId ? { teacherId: newTeacherId } : {}) })
             .where(eq(classes.id, id))
             .returning();
+        if (row!.teacherId !== before.teacherId) await forgetClass(tx, id, before.teacherId);
         return row;
     });
 
@@ -308,6 +310,7 @@ router.delete('/:id/students/:studentId', async (req, res) => {
             .where(and(eq(enrollments.classId, id), eq(enrollments.studentId, studentId)))
             .returning();
         if (removed.length === 0) throw new HttpError(404, "That student isn't in this class.");
+        await forgetClass(tx, id, studentId);
     });
 
     res.json({ data: { id: studentId } });

@@ -8,6 +8,7 @@ import { env } from "../config/env";
 import { filesFromStudent } from "../lib/assignments";
 import { auth } from "../lib/auth";
 import { contains, HttpError, paginate, paginationSchema, searchSchema } from "../lib/http";
+import { forgetAllClasses } from "../lib/notifications";
 import { removeStoredFiles } from "../lib/storage";
 import { requireRole } from "../middleware/auth";
 
@@ -89,6 +90,7 @@ router.patch("/:id", async (req, res) => {
             }
         }
 
+        if (target.role === 'admin' && body.role && body.role !== 'admin') await forgetAllClasses(tx, id);
         const [row] = await tx.update(user).set(body).where(eq(user.id, id)).returning();
         return row;
     });
