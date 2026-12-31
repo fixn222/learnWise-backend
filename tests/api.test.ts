@@ -2020,3 +2020,79 @@ test('people who completed a course before certificates existed get theirs on th
     await db.insert(courseCompletions).values({ classId: cls.id, studentId: l.id });
     assert.ok((await l.get(`/api/classes/${cls.id}/content`)).json.data.certificateCode, 'also with a newer lesson left to do');
 });
+
+// ---- The whole journey ----
+
+test('from visitor to certificate, following "Continue learning" all the way', async () => {
+    // An admin builds a course: two modules, each with a lesson and a quiz.
+    const a = api(admin.cookie);
+    const created = async (path: string, body: object) => {
+        const res = await a.post(path, body);
+        assert.equal(res.status, 201, `${path} ${JSON.stringify(res.json)}`);
+        return res.json.data.id as number;
+    };
+    const course = await created('/api/classes', newClass({ name: `Sailing ${run}` }));
+    const expected: { kind: string; id: number }[] = [];
+    for (const title of ['Basics', 'Next steps']) {
+        const module = await created(`/api/classes/${course}/modules`, { title });
+        const lesson = await created(`/api/modules/${module}/lessons`, { title: `${title} lesson` });
+        assert.equal((await a.patch(`/api/lessons/${lesson}`, published)).status, 200);
+        const quiz = await created(`/api/modules/${module}/quizzes`, { title: `${title} quiz` });
+        await created(`/api/quizzes/${quiz}/questions`, MC);
+        await created(`/api/quizzes/${quiz}/questions`, TF);
+        assert.equal((await a.patch(`/api/quizzes/${quiz}`, published)).status, 200);
+        expected.push({ kind: 'lesson', id: lesson }, { kind: 'quiz', id: quiz });
+    }
+    assert.equal((await a.patch(`/api/classes/${course}`, { published: true })).status, 200);
+
+    // A visitor finds it, but needs an account to go further.
+    assert.ok(await inCatalogue(course, `&search=Sailing ${run}`));
+    assert.equal((await guest.post(`/api/courses/${course}/enrolment`)).status, 401);
+    const { email } = await signUp('journey');
+    const early = await call('POST', '/api/auth/sign-in/email', { body: { email, password: PASSWORD } });
+    assert.equal(early.status, 403, 'the email address has to be verified first');
+    const { cookie } = await call('GET', lastLink(email, 'verify-email'));
+    const l = api(cookie);
+    assert.equal((await l.get(`/api/lessons/${expected[0]!.id}`)).status, 404, 'not enrolled yet');
+    assert.equal((await l.post(`/api/courses/${course}/enrolment`)).status, 201);
+
+    // They always do the next step, failing each quiz once.
+    const mine = async () => (await l.get(`/api/classes/${course}`)).json.data;
+    const visited: { kind: string; id: number }[] = [];
+    for (let step = (await mine()).nextStep; step; step = (await mine()).nextStep) {
+        assert.ok(visited.length < expected.length, 'stuck on the same step');
+        assert.deepEqual((await l.get('/api/certificates')).json.data, [], 'no certificate before the end');
+        visited.push(step);
+        if (step.kind === 'lesson') {
+            assert.equal((await l.get(`/api/lessons/${step.id}`)).status, 200);
+            assert.equal((await put(cookie, `/api/lessons/${step.id}/completion`, {})).status, 200);
+            continue;
+        }
+        const attempt = async (right: boolean) => {
+            const { id } = (await start(step.id, cookie)).json.data;
+            const { questions } = (await l.get(`/api/attempts/${id}`)).json.data;
+            const answers = questions.map((q: any) => {
+                const correct = q.type === 'true_false' ? TF.correctOption : MC.correctOption;
+                return { questionId: q.id, choice: right ? correct : 1 - correct };
+            });
+            assert.equal((await l.post(`/api/attempts/${id}/submit`, { answers })).status, 200);
+            return { id, passed: (await l.get(`/api/attempts/${id}`)).json.data.passed };
+        };
+        const failed = await attempt(false);
+        assert.equal(failed.passed, false);
+        assert.deepEqual((await mine()).nextStep, step, 'a failed quiz stays the next step');
+        assert.equal((await start(step.id, cookie)).status, 409, 'they have to wait');
+        await db.update(quizAttempts).set({ submittedAt: new Date(Date.now() - 11 * 60_000) }).where(eq(quizAttempts.id, failed.id));
+        assert.equal((await attempt(true)).passed, true);
+    }
+    assert.deepEqual(visited, expected);
+
+    // The course is completed, and a stranger can check the emailed certificate.
+    const done = await mine();
+    assert.ok(done.completedAt);
+    assert.deepEqual([done.completedCount, done.passedQuizCount], [2, 2]);
+    const code = lastLink(email, 'Your certificate').split('/').at(-1);
+    assert.equal(done.certificateCode, code);
+    const seen = (await guest.get(`/api/certificates/${code}`)).json.data;
+    assert.deepEqual([seen.learnerName, seen.courseName, seen.revokedAt], ['journey', `Sailing ${run}`, null]);
+});
