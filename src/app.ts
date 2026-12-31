@@ -10,6 +10,7 @@ import departmentsRouter from './routes/departments.route';
 import subjectRouter from './routes/subjects.route';
 import usersRouter from './routes/users.route';
 import classesRouter from './routes/classes.route';
+import coursesRouter from './routes/courses.route';
 import assignmentsRouter from './routes/assignments.route';
 import gradesRouter from './routes/grades.route';
 import calendarRouter from './routes/calendar.route';
@@ -38,6 +39,9 @@ app.use(loadUser);
 app.use(securityMiddleware);
 // Long lessons don't fit in the default 100 KB.
 app.use(express.json({ limit: '1mb' }));
+
+// Open to everyone, signed in or not. The security middleware above limits how often.
+app.use('/api/courses', coursesRouter);
 
 app.use('/api/departments', requireRole(), departmentsRouter);
 app.use('/api/subjects', requireRole(), subjectRouter);

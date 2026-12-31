@@ -216,7 +216,9 @@ test('invalid classes are rejected with a readable message', async () => {
     assert.equal((await post({})).status, 201);
     for (const [over, field] of [
         [{ teacherId: student.id }, 'teacherId'],
-        [{ teacherId: undefined }, 'teacherId'],
+        [{ teacherId: 'missing' }, 'teacherId'],
+        [{ level: 'expert' }, 'level'],
+        [{ estimatedHours: 0 }, 'estimatedHours'],
         [{ subjectId: 2147483647 }, 'subjectId'],
         [{ capacity: 0 }, 'capacity'],
         [{ bannerUrl: 'javascript:alert(1)' }, 'bannerUrl'],
@@ -1644,4 +1646,125 @@ test('someone whose news keeps being renewed still gets a turn', async (t) => {
     assert.deepEqual(asked, [busy!.email]);
     await sendSummaries(at(17, 12), 1);
     assert.deepEqual(asked, [busy!.email, other!.email]);
+});
+
+// ---- Open courses ----
+
+const { departments: categories } = await import('../src/db/schema');
+const guest = {
+    get: (path: string) => call('GET', path),
+    post: (path: string) => call('POST', path, { body: {} }),
+};
+
+/** A course in the public catalogue with one published lesson. */
+const openCourse = async (over: object = {}) => {
+    const cls = await makeClass(over);
+    const module = await makeModule(cls.id, 'Basics');
+    const lesson = await makeLesson(module, 'First', { ...published, content: '<p>SECRET-TEXT</p>', videoUrl: 'https://youtu.be/nykOeWgQcHM' });
+    const res = await api(admin.cookie).patch(`/api/classes/${cls.id}`, { published: true });
+    assert.equal(res.status, 200, JSON.stringify(res.json));
+    return { ...cls, module, lesson };
+};
+const inCatalogue = async (id: number, query = '') =>
+    (await guest.get(`/api/courses?limit=100${query}`)).json.data.some((c: any) => c.id === id);
+
+test('only courses an admin published are public', async () => {
+    const cls = await makeClass();
+    const path = `/api/classes/${cls.id}`;
+    const a = api(admin.cookie);
+    assert.equal((await guest.get(`/api/courses/${cls.id}`)).status, 404, 'hidden until published');
+    assert.ok(!(await inCatalogue(cls.id)));
+    assert.equal((await api(student.cookie).post(`/api/courses/${cls.id}/enrolment`)).status, 404);
+
+    const module = await makeModule(cls.id);
+    assert.equal((await a.patch(path, { published: true })).status, 409, 'no lessons');
+    const lesson = await makeLesson(module, 'Draft', {});
+    assert.equal((await a.patch(path, { published: true })).status, 409, 'only a draft lesson');
+    await api(teacher.cookie).patch(`/api/lessons/${lesson}`, published);
+    assert.equal((await api(teacher.cookie).patch(path, { published: true })).status, 403);
+    const first = (await a.patch(path, { published: true })).json.data.publishedAt;
+    assert.equal((await a.patch(path, { published: true })).json.data.publishedAt, first);
+    assert.ok(await inCatalogue(cls.id));
+
+    assert.equal((await a.patch(path, { status: 'archived' })).status, 200);
+    assert.equal((await guest.get(`/api/courses/${cls.id}`)).status, 404);
+    await a.patch(path, { status: 'active', published: false });
+    assert.ok(!(await inCatalogue(cls.id)));
+});
+
+test('visitors see a course but nothing private in it', async () => {
+    const cls = await openCourse({ level: 'advanced', estimatedHours: 12 });
+    await makeLesson(cls.module, 'HIDDEN-DRAFT', {});
+    await makeModule(cls.id, 'EMPTY-MODULE');
+    const res = await guest.get(`/api/courses/${cls.id}`);
+    assert.equal(res.status, 200);
+    const { data } = res.json;
+    assert.deepEqual(data.modules, [{ id: cls.module, title: 'Basics', lessons: [{ id: cls.lesson, title: 'First', hasVideo: true }] }]);
+    assert.deepEqual([data.level, data.estimatedHours, data.lessonCount, data.learnerCount, data.enrolled], ['advanced', 12, 1, 0, false]);
+    const everything = JSON.stringify([data, (await guest.get('/api/courses?limit=100')).json]);
+    for (const secret of [cls.inviteCode, teacher.id, 'SECRET-TEXT', 'HIDDEN-DRAFT', 'EMPTY-MODULE', 'nykOeWgQcHM']) {
+        assert.ok(!everything.includes(secret), secret);
+    }
+    for (const path of [`/api/lessons/${cls.lesson}`, `/api/classes/${cls.id}`, `/api/classes/${cls.id}/content`]) {
+        assert.equal((await guest.get(path)).status, 401, path);
+    }
+    assert.equal((await guest.post(`/api/courses/${cls.id}/enrolment`)).status, 401);
+    assert.equal((await guest.get('/api/courses/abc')).status, 404);
+});
+
+test('the catalogue can be searched and filtered', async () => {
+    const [dept] = await db.insert(categories).values({ code: `F-${run}`, name: `Filter ${run}` }).returning();
+    const subject = (await api(admin.cookie).post('/api/subjects', { name: 'Knots', code: `k-${run}`, departmentId: dept!.id })).json.data;
+    const cls = await openCourse({ name: `Sailing ${run}`, subjectId: subject.id, level: 'intermediate' });
+    const category = async () => (await guest.get('/api/courses/categories')).json.data.find((c: any) => c.id === dept!.id);
+    assert.deepEqual(await category(), { id: dept!.id, name: dept!.name, courseCount: 1 });
+    for (const query of [`&search=sailing ${run}`, '&search=knots', `&categoryId=${dept!.id}`, '&level=intermediate']) {
+        assert.ok(await inCatalogue(cls.id, query), query);
+    }
+    for (const query of ['&search=nothing-like-this', '&categoryId=2147483647', '&level=beginner']) {
+        assert.ok(!(await inCatalogue(cls.id, query)), query);
+    }
+    assert.equal((await guest.get('/api/courses?level=expert')).status, 400);
+    const { pagination, data } = (await guest.get(`/api/courses?categoryId=${dept!.id}&limit=1`)).json;
+    assert.deepEqual([pagination.total, data.length], [1, 1]);
+    await api(admin.cookie).patch(`/api/classes/${cls.id}`, { published: false });
+    assert.equal(await category(), undefined, 'empty categories are left out');
+});
+
+test('anyone can enrol, learn, leave and come back', async () => {
+    // Full as a class, which doesn't matter for a course.
+    const cls = await openCourse({ capacity: 1 });
+    const learners = await Promise.all(['open1', 'open2', 'open3'].map((name) => createUser(name, 'student')));
+    const enrol = (u: (typeof learners)[number]) => api(u.cookie).post(`/api/courses/${cls.id}/enrolment`);
+    assert.deepEqual((await Promise.all(learners.map(enrol))).map((r) => r.status), [201, 201, 201]);
+    const l = api(learners[0]!.cookie);
+    assert.equal((await enrol(learners[0]!)).status, 201, 'safe to send twice');
+    assert.equal((await enrol(teacher)).status, 403);
+
+    const second = await makeLesson(cls.module, 'Second', published);
+    const see = async () => (await l.get(`/api/courses/${cls.id}`)).json.data;
+    const next = async () => (await l.get('/api/classes')).json.data.find((c: any) => c.id === cls.id).nextLessonId;
+    assert.deepEqual([(await see()).enrolled, (await see()).learnerCount, await next()], [true, 3, cls.lesson]);
+    assert.equal((await l.get(`/api/lessons/${cls.lesson}`)).status, 200);
+    await put(learners[0]!.cookie, `/api/lessons/${cls.lesson}/completion`, {});
+    assert.deepEqual([(await see()).completedCount, await next()], [1, second]);
+
+    // Hiding a course doesn't take it away from people who already started.
+    await api(admin.cookie).patch(`/api/classes/${cls.id}`, { published: false });
+    assert.equal((await l.get(`/api/lessons/${second}`)).status, 200);
+    await api(admin.cookie).patch(`/api/classes/${cls.id}`, { published: true });
+
+    assert.equal((await l.del(`/api/classes/${cls.id}/students/${learners[0]!.id}`)).status, 200);
+    assert.equal((await see()).enrolled, false);
+    assert.equal((await l.get(`/api/lessons/${cls.lesson}`)).status, 404);
+    await enrol(learners[0]!);
+    assert.equal((await see()).completedCount, 1, 'progress is kept');
+    await put(learners[0]!.cookie, `/api/lessons/${second}/completion`, {});
+    assert.equal(await next(), null, 'nothing left');
+});
+
+test('admins can run a course themselves', async () => {
+    const res = await api(admin.cookie).post('/api/classes', newClass({ capacity: undefined }));
+    assert.equal(res.status, 201, JSON.stringify(res.json));
+    assert.equal((await api(admin.cookie).get(`/api/classes/${res.json.data.id}`)).json.data.teacher.id, admin.id);
 });

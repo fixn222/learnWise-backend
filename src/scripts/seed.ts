@@ -137,6 +137,7 @@ await db.transaction(async (tx) => {
                 content: '<p>This one is still a draft, so students can\'t see it.</p>',
             },
         ]);
+        await tx.update(classes).set({ publishedAt: new Date(), estimatedHours: 2 }).where(eq(classes.id, demoClass.id));
     }
 
     if (demoClass && !(await tx.$count(announcements, eq(announcements.classId, demoClass.id)))) {
