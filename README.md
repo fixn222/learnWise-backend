@@ -81,6 +81,11 @@ Quizzes in a module are marked automatically, so they can't have short answers, 
 run out of attempts. The pass mark is 70% and the wait between attempts 10 minutes, unless changed.
 Learners see which answers were wrong straight away, and the correct ones once they've passed.
 
+They also get a badge and a certificate, and an email about it. A certificate keeps the names it was
+given with, so it stays the same when the course is changed or deleted. Anyone with its number can check
+it at `/certificates/<number>` in the app. Admins can cancel one, bring it back, or correct the name.
+Certificates are made as PDF when someone downloads them; nothing is stored.
+
 `npm run db:demo-quizzes` adds a quiz to each module of the four demo courses. It's safe to run again.
 
 ## API
@@ -95,6 +100,9 @@ Errors are always `{ error, message, details? }`.
 | `POST`, `PATCH`, `DELETE` on departments and subjects | admin |
 | `GET /api/courses` (with `search`, `categoryId`, `level`), `/api/courses/categories`, `/api/courses/:id` | anyone; only published courses |
 | `POST /api/courses/:id/enrolment` | student |
+| `GET /api/certificates` | students get their own, admins all |
+| `GET /api/certificates/:code` (and `/pdf`) | anyone with the number |
+| `PATCH /api/certificates/:code` with `{ revoked }` or `{ learnerName }` | admin |
 | `PATCH /api/classes/:id` with `{ published }` (adds to or removes from the catalogue) | admin |
 | `GET /api/classes` (and `/:id`) | admins see all, teachers their own, students the ones they joined |
 | `POST /api/classes`, `PATCH /api/classes/:id` | admin, or the class's teacher |
