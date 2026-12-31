@@ -4,15 +4,15 @@ import { z } from 'zod';
 import { db } from '../db';
 import { classes, notifications, user } from '../db/schema';
 import { paginate, paginationSchema } from '../lib/http';
-import { isOpenable, notificationText } from '../lib/notifications';
+import { notificationText } from '../lib/notifications';
 
 const router = express.Router();
 
-const unreadBy = (userId: string) => and(eq(notifications.userId, userId), isNull(notifications.readAt), isOpenable());
+const unreadBy = (userId: string) => and(eq(notifications.userId, userId), isNull(notifications.readAt));
 
 router.get('/notifications', async (req, res) => {
     const { page, limit } = paginationSchema.parse(req.query);
-    const where = and(eq(notifications.userId, req.user!.id), isOpenable());
+    const where = eq(notifications.userId, req.user!.id);
     const [total, rows] = await Promise.all([
         db.$count(notifications, where),
         db
@@ -21,7 +21,6 @@ router.get('/notifications', async (req, res) => {
                 kind: notifications.kind,
                 refId: notifications.refId,
                 title: notifications.title,
-                dueAt: notifications.dueAt,
                 createdAt: notifications.createdAt,
                 readAt: notifications.readAt,
                 class: { id: classes.id, name: classes.name },

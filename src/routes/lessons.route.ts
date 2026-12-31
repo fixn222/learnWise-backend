@@ -16,7 +16,7 @@ import { receiveFile, saveUpload, sendFile } from '../lib/uploads';
 import { requireRole } from '../middleware/auth';
 
 const router = express.Router();
-const staff = requireRole('admin', 'teacher');
+const staff = requireRole('admin');
 const student = requireRole('student');
 
 const MAX_FILES_PER_LESSON = 20;
@@ -171,7 +171,7 @@ router.delete('/modules/:id', staff, async (req, res) => {
         const inside = await tx.select({ id: lessons.id }).from(lessons).where(eq(lessons.moduleId, id));
         await removeNotifications(tx, ['lesson'], inside.map((lesson) => lesson.id));
         const quizzesInside = await tx.select({ id: quizzes.id }).from(quizzes).where(eq(quizzes.moduleId, id));
-        await removeNotifications(tx, ['quiz', 'quiz_due', 'quiz_grade'], quizzesInside.map((quiz) => quiz.id));
+        await removeNotifications(tx, ['quiz'], quizzesInside.map((quiz) => quiz.id));
         await tx.delete(modules).where(eq(modules.id, id));
         return { data, files };
     });

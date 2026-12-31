@@ -67,7 +67,7 @@ export const auth = betterAuth({
         additionalFields: {
             // input: false means clients can never choose their own role.
             role: {
-                type: ['student', 'teacher', 'admin'], required: true, defaultValue: 'student', input: false
+                type: ['student', 'admin'], required: true, defaultValue: 'student', input: false
             },
             imageCldPubId: {
                 type: 'string', required: false, input: true

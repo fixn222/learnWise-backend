@@ -15,9 +15,6 @@ export const isFinished = ({ submittedAt, deadline }: Pick<QuizAttempt, 'submitt
 export const finishedAttempts = () =>
     or(isNotNull(quizAttempts.submittedAt), lt(quizAttempts.deadline, new Date(Date.now() - GRACE_MS)))!;
 
-export const isClosed = ({ closesAt }: Pick<Quiz, 'closesAt'>) => closesAt !== null && closesAt <= new Date();
-
-/** Reaching the pass mark is enough, even while short answers still have to be marked. */
 export const isPassed = ({ score, points }: { score: number; points: number }, { passMark }: Pick<Quiz, 'passMark'>) =>
     score * 100 >= passMark * points;
 
@@ -31,20 +28,10 @@ export const retryAt = (
     return ended.length > 0 && next > Date.now() ? new Date(next) : null;
 };
 
-/** Correct answers are shown once a quiz closes or, if it never does, when no attempts are left. */
-export const mayShowAnswers = (quiz: Quiz, attemptsUsed: number) =>
-    quiz.closesAt ? isClosed(quiz) : quiz.maxAttempts !== null && attemptsUsed >= quiz.maxAttempts;
-
-const answered = sql`trim(coalesce(${attemptAnswers.text}, '')) <> ''`;
-
-/** What an answer is worth. Short answers count as zero until the teacher marks them. */
+/** What an answer is worth. */
 export const awardedPoints = sql<number>`case
-    when ${questions.type} = 'short_answer' then least(coalesce(${attemptAnswers.points}, 0), ${questions.points})
     when ${attemptAnswers.choice} = ${questions.correctOption} then ${questions.points}
     else 0 end`.mapWith(Number);
-
-/** A short answer that the teacher still has to mark. Blank ones don't need it. */
-export const needsMarking = sql<boolean>`(${questions.type} = 'short_answer' and ${attemptAnswers.points} is null and ${answered})`;
 
 /**
  * Scores are worked out from the answers every time, so correcting a question re-marks everyone.
@@ -61,7 +48,6 @@ export const attemptScores = (where: SQL | undefined, tx: Tx | typeof db = db) =
             deadline: quizAttempts.deadline,
             score: sql<number>`sum(${awardedPoints})`.mapWith(Number),
             points: sql<number>`sum(${questions.points})`.mapWith(Number),
-            toMark: sql<number>`count(*) filter (where ${needsMarking})`.mapWith(Number),
         })
         .from(quizAttempts)
         .innerJoin(questions, eq(questions.quizId, quizAttempts.quizId))
@@ -107,11 +93,11 @@ export const hasAttempts = async (tx: Tx, quizId: number) =>
 /** Questions can't be added or removed once someone has started, or scores couldn't be compared. */
 export const requireNoAttempts = async (tx: Tx, quizId: number) => {
     if (await hasAttempts(tx, quizId)) {
-        throw new HttpError(409, "Students have started this quiz, so questions can't be added or removed.");
+        throw new HttpError(409, "Learners have started this quiz, so questions can't be added or removed.");
     }
 };
 
-/** Finds an attempt: students only their own, staff those in classes they manage. */
+/** Finds an attempt: learners only their own, admins all. */
 export const findAttempt = async (id: number, currentUser: CurrentUser) => {
     const [found] = await db
         .select({ attempt: quizAttempts, quiz: quizzes })
@@ -137,7 +123,7 @@ export const lockAttempt = async (tx: Tx, id: number) => {
     return row;
 };
 
-export type AnswerInput = { questionId: number; choice?: number | null | undefined; text?: string | undefined };
+export type AnswerInput = { questionId: number; choice?: number | null | undefined };
 
 /** Saves answers after checking that each one fits its question. */
 export const saveAnswers = async (tx: Tx, attempt: QuizAttempt, answers: AnswerInput[]) => {
@@ -151,16 +137,13 @@ export const saveAnswers = async (tx: Tx, attempt: QuizAttempt, answers: AnswerI
 
     // Keyed by question, because one insert can't touch the same row twice.
     const values = new Map<number, typeof attemptAnswers.$inferInsert>();
-    for (const { questionId, choice = null, text = '' } of answers) {
+    for (const { questionId, choice = null } of answers) {
         const question = byId.get(questionId);
         if (!question) throw new HttpError(400, "That question isn't in this quiz.");
-        const isText = question.type === 'short_answer';
-        if (!isText && choice !== null && choice >= question.options.length) {
+        if (choice !== null && choice >= question.options.length) {
             throw new HttpError(400, "That isn't one of the options.");
         }
-        values.set(questionId, {
-            attemptId: attempt.id, questionId, choice: isText ? null : choice, text: isText ? text : null,
-        });
+        values.set(questionId, { attemptId: attempt.id, questionId, choice });
     }
 
     await tx
@@ -168,6 +151,6 @@ export const saveAnswers = async (tx: Tx, attempt: QuizAttempt, answers: AnswerI
         .values([...values.values()])
         .onConflictDoUpdate({
             target: [attemptAnswers.attemptId, attemptAnswers.questionId],
-            set: { choice: sql`excluded.choice`, text: sql`excluded.text` },
+            set: { choice: sql`excluded.choice` },
         });
 };

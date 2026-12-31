@@ -6,9 +6,9 @@ import { classes, modules, questions, quizzes } from '../db/schema';
 /** The question, the correct answer, then the wrong ones. */
 type Row = [prompt: string, correct: string, ...wrong: string[]];
 
-/** By invite code, then by the title of the module. */
+/** By the name of the course, then by the title of the module. */
 const courses: Record<string, Record<string, Row[]>> = {
-    DEMOPY22: {
+    'Python Programming': {
         'Python basics': [
             ['What does the = sign do in Python?', 'Gives a name to a value', 'States that two things are equal', 'Compares two values', 'Prints a value'],
             ['What is the type of 3.14?', 'float', 'int', 'str', 'bool'],
@@ -26,7 +26,7 @@ const courses: Record<string, Record<string, Row[]>> = {
             ['Which of these can\'t be a key in a dictionary?', 'A list', 'A string', 'A number', 'A tuple of numbers'],
         ],
     },
-    DEMOAL22: {
+    'Algorithms and Data Structures': {
         Foundations: [
             ['When is an algorithm correct?', 'When it gives a correct output for every possible input', 'When it works for most inputs', 'When it runs quickly', 'When it uses little memory'],
             ['What does asymptotic notation describe?', 'How running time grows with the size of the input', 'The exact running time in seconds', 'The number of lines of code', 'The speed of the computer'],
@@ -44,7 +44,7 @@ const courses: Record<string, Record<string, Row[]>> = {
             ['What does the time of most operations on a binary tree depend on?', 'The height of the tree', 'The number of leaves', 'The value in the root', 'The size of the keys'],
         ],
     },
-    DEMOCA22: {
+    'Single Variable Calculus': {
         'What a derivative is': [
             ['A tangent line is the limit of which lines?', 'Secant lines', 'Parallel lines', 'Vertical lines', 'Normal lines'],
             ['What is the derivative of x⁵?', '5x⁴', 'x⁴', '5x⁵', '4x⁵'],
@@ -62,7 +62,7 @@ const courses: Record<string, Record<string, Row[]>> = {
             ['What is the derivative of xˣ, for x greater than 0?', 'xˣ(ln x + 1)', 'x·xˣ⁻¹', 'xˣ·ln x', 'xˣ'],
         ],
     },
-    DEMOEE22: {
+    'Circuits and Electronics': {
         'Analysing circuits': [
             ['A 9 V battery is connected to a 450 Ω resistor. What is the current?', '20 mA', '50 mA', '2 mA', '4 A'],
             ['What does KVL say?', 'The voltages around any loop add up to zero', 'The currents into any node add up to zero', 'Voltage equals current times resistance', 'Power is always conserved in a resistor'],
@@ -84,21 +84,21 @@ const courses: Record<string, Record<string, Row[]>> = {
 
 let added = 0;
 await db.transaction(async (tx) => {
-    for (const [inviteCode, byModule] of Object.entries(courses)) {
+    for (const [course, byModule] of Object.entries(courses)) {
         const found = await tx
-            .select({ id: modules.id, title: modules.title, classId: classes.id, course: classes.name })
+            .select({ id: modules.id, title: modules.title, classId: classes.id })
             .from(modules)
             .innerJoin(classes, eq(modules.classId, classes.id))
-            .where(eq(classes.inviteCode, inviteCode))
+            .where(eq(classes.name, course))
             .for('update', { of: modules });
         for (const [title, rows] of Object.entries(byModule)) {
             const module = found.find((row) => row.title === title);
             if (!module) {
-                console.log(`Skipped: no module "${title}" in the course with code ${inviteCode}`);
+                console.log(`Skipped: no module "${title}" in ${course}`);
                 continue;
             }
             if (await tx.$count(quizzes, eq(quizzes.moduleId, module.id))) {
-                console.log(`Skipped: ${module.course}, ${title} already has a quiz`);
+                console.log(`Skipped: ${course}, ${title} already has a quiz`);
                 continue;
             }
             const [quiz] = await tx
@@ -108,7 +108,6 @@ await db.transaction(async (tx) => {
                     moduleId: module.id,
                     title: `Quiz: ${title}`,
                     instructions: `<p>${rows.length} questions about this module. Take your time, and try again if you don't pass.</p>`,
-                    maxAttempts: null,
                     retryWaitMinutes: 10,
                     shuffle: true,
                     status: 'published',
@@ -123,7 +122,7 @@ await db.transaction(async (tx) => {
                 };
             }));
             added += 1;
-            console.log(`Added: ${module.course}, ${title}`);
+            console.log(`Added: ${course}, ${title}`);
         }
     }
 });

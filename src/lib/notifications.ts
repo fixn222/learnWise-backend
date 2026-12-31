@@ -1,8 +1,5 @@
-import { and, asc, eq, inArray, isNotNull, notExists, notInArray, or, sql } from 'drizzle-orm';
-import { db } from '../db';
-import {
-    assignments, enrollments, notifications, quizAttempts, quizzes, replies, submissions, type NotificationKind,
-} from '../db/schema';
+import { and, asc, eq, inArray, notExists, notInArray, sql } from 'drizzle-orm';
+import { enrollments, notifications, quizAttempts, replies, type NotificationKind } from '../db/schema';
 import type { Tx } from './class-access';
 
 type News = {
@@ -10,18 +7,12 @@ type News = {
     refId: number;
     classId: number;
     title: string;
-    dueAt?: Date | null;
 };
 
 const MESSAGES: Record<NotificationKind, (title: string) => string> = {
     announcement: (title) => `Announcement: ${title}`,
     lesson: (title) => `New lesson: ${title}`,
-    assignment: (title) => `New assignment: ${title}`,
     quiz: (title) => `New quiz: ${title}`,
-    assignment_grade: (title) => `Graded: ${title}`,
-    quiz_grade: (title) => `Marked: ${title}`,
-    assignment_due: (title) => `Due soon: ${title}`,
-    quiz_due: (title) => `Closing soon: ${title}`,
     discussion: (title) => `New discussion: ${title}`,
     reply: (title) => `New replies in: ${title}`,
 };
@@ -42,33 +33,10 @@ export const notify = async (tx: Tx, userIds: string[], news: News) => {
         .onConflictDoUpdate({
             target: [notifications.userId, notifications.kind, notifications.refId],
             set: {
-                title: news.title, dueAt: news.dueAt ?? null,
-                createdAt: sql`now()`, readAt: null, emailedAt: null,
+                title: news.title, createdAt: sql`now()`, readAt: null, emailedAt: null,
             },
         });
 };
-
-/** Students who have nothing left to do for this work: they handed it in, were graded, or started the quiz. */
-export const studentsDoneWith = (tx: Tx, kind: 'assignment' | 'quiz', id: number) =>
-    kind === 'assignment'
-        ? tx
-            .select({ id: submissions.studentId })
-            .from(submissions)
-            .where(and(
-                eq(submissions.assignmentId, id),
-                or(isNotNull(submissions.submittedAt), isNotNull(submissions.grade))
-            ))
-        : tx.select({ id: quizAttempts.studentId }).from(quizAttempts).where(eq(quizAttempts.quizId, id));
-
-/** Grades of work that's back in draft are kept, but not shown or emailed until it's published again. */
-export const isOpenable = () => and(
-    notExists(db.select({ one: sql`1` }).from(assignments).where(and(
-        eq(notifications.kind, 'assignment_grade'), eq(assignments.id, notifications.refId), eq(assignments.status, 'draft')
-    ))),
-    notExists(db.select({ one: sql`1` }).from(quizzes).where(and(
-        eq(notifications.kind, 'quiz_grade'), eq(quizzes.id, notifications.refId), eq(quizzes.status, 'draft')
-    )))
-);
 
 export const notifyStudents = async (tx: Tx, news: News) => {
     const { kind, refId } = news;
@@ -77,9 +45,12 @@ export const notifyStudents = async (tx: Tx, news: News) => {
         .from(enrollments)
         .where(and(
             eq(enrollments.classId, news.classId),
-            // Work can be published a second time, after some have done it.
-            kind === 'assignment' || kind === 'quiz'
-                ? notInArray(enrollments.studentId, studentsDoneWith(tx, kind, refId))
+            // A quiz can be published a second time, after some have started it.
+            kind === 'quiz'
+                ? notInArray(
+                    enrollments.studentId,
+                    tx.select({ id: quizAttempts.studentId }).from(quizAttempts).where(eq(quizAttempts.quizId, refId))
+                )
                 : undefined
         ))
         .orderBy(asc(enrollments.studentId));
@@ -98,7 +69,7 @@ export const removeNotifications = async (tx: Tx, kinds: NotificationKind[], ref
 
 /** Keeps what people were already told correct, without telling them again. */
 export const correctNotifications = async (
-    tx: Tx, kinds: NotificationKind[], refId: number, changes: { title?: string; dueAt?: Date | null }
+    tx: Tx, kinds: NotificationKind[], refId: number, changes: { title: string }
 ) => {
     await tx.update(notifications).set(changes)
         .where(and(inArray(notifications.kind, kinds), eq(notifications.refId, refId)));
@@ -126,27 +97,16 @@ export const forgetDeletedReplies = async (tx: Tx, discussionId: number) => {
     ));
 };
 
-type WorkState = { id: number; title: string; status: 'draft' | 'published'; dueAt?: Date | null };
+type WorkState = { id: number; title: string; status: 'draft' | 'published' };
 
-/** Tells students when a lesson, assignment or quiz is published, and keeps that up to date. */
+/** Tells students when a lesson or quiz is published, and keeps that up to date. */
 export const workChanged = async (
-    tx: Tx, kind: 'lesson' | 'assignment' | 'quiz', classId: number, before: WorkState, after: WorkState
+    tx: Tx, kind: 'lesson' | 'quiz', classId: number, before: WorkState, after: WorkState
 ) => {
-    const reminder: NotificationKind[] = kind === 'lesson' ? [] : [`${kind}_due`];
-    const grade: NotificationKind[] = kind === 'lesson' ? [] : [`${kind}_grade`];
-    if (before.title !== after.title) {
-        await correctNotifications(tx, [kind, ...reminder, ...grade], after.id, { title: after.title });
-    }
+    if (before.title !== after.title) await correctNotifications(tx, [kind], after.id, { title: after.title });
     if (before.status === 'draft' && after.status === 'published') {
-        await notifyStudents(tx, { kind, refId: after.id, classId, title: after.title, dueAt: after.dueAt ?? null });
+        await notifyStudents(tx, { kind, refId: after.id, classId, title: after.title });
     } else if (before.status === 'published' && after.status === 'draft') {
-        // Grades stay, hidden by isOpenable, so nobody misses theirs when this is published again.
-        await removeNotifications(tx, [kind, ...reminder], [after.id]);
-    } else if (after.status === 'published') {
-        if (before.dueAt?.getTime() !== after.dueAt?.getTime()) {
-            await correctNotifications(tx, [kind], after.id, { dueAt: after.dueAt ?? null });
-            // They get a new reminder when the new deadline is near.
-            await removeNotifications(tx, reminder, [after.id]);
-        }
+        await removeNotifications(tx, [kind], [after.id]);
     }
 };

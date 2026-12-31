@@ -11,7 +11,7 @@ import {
 import { requireRole } from '../middleware/auth';
 
 const router = express.Router();
-const staff = requireRole('admin', 'teacher');
+const staff = requireRole('admin');
 
 const content = z.string().trim().min(1, 'Write something first').max(10_000);
 const postSchema = z.object({ title: z.string().trim().min(2).max(255), content });
@@ -56,7 +56,7 @@ router.post('/classes/:id/announcements', staff, async (req, res) => {
         const [row] = await tx.insert(announcements).values({ ...body, classId, authorId: req.user!.id }).returning();
         const news = { kind: 'announcement' as const, refId: row!.id, classId, title: row!.title };
         await notifyStudents(tx, news);
-        // When an admin posts, the teacher should know too.
+        // When another admin posts, whoever runs the course should know too.
         if (teacherId !== req.user!.id) await notify(tx, [teacherId], news);
         return row;
     });
@@ -137,7 +137,7 @@ router.get('/classes/:id/discussions', async (req, res) => {
     res.json({ data, pagination: paginate(page, limit, total) });
 });
 
-// Everyone in the class can start one. A teacher's goes to the students, a student's to the teacher.
+// Everyone in the course can start one. An admin's goes to the learners, a learner's to whoever runs the course.
 router.post('/classes/:id/discussions', async (req, res) => {
     const body = postSchema.parse(req.body);
     const currentUser = req.user!;
@@ -190,7 +190,7 @@ router.patch('/discussions/:id', async (req, res) => {
     const data = await db.transaction(async (tx) => {
         const discussion = await lockDiscussion(tx, id, currentUser);
         const isEdit = Object.keys(text).length > 0;
-        if (locked !== undefined && !isStaff(currentUser)) throw new HttpError(403, 'Only teachers can lock a discussion.');
+        if (locked !== undefined && !isStaff(currentUser)) throw new HttpError(403, 'Only admins can lock a discussion.');
         if (isEdit) {
             requireAuthor(discussion, currentUser);
             requireOpen(discussion, currentUser);
@@ -219,7 +219,7 @@ router.delete('/discussions/:id', async (req, res) => {
             if (discussion.authorId !== currentUser.id) throw new HttpError(403, 'You can only delete your own posts.');
             requireOpen(discussion, currentUser);
             const answered = await tx.$count(replies, eq(replies.discussionId, id));
-            if (answered) throw new HttpError(409, 'This already has replies, so only your teacher can delete it.');
+            if (answered) throw new HttpError(409, 'This already has replies, so only an admin can delete it.');
         }
         await removeNotifications(tx, ['discussion', 'reply'], [id]);
         await tx.delete(discussions).where(eq(discussions.id, id));
