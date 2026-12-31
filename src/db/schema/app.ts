@@ -268,6 +268,24 @@ export const courseCompletions = pgTable('course_completions', {
     index('course_completions_class_id_idx').on(table.classId),
 ]);
 
+/** Proof of a completed course. The names are copies, so it stays valid when the course changes. */
+export const certificates = pgTable('certificates', {
+    id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
+    // The number on the certificate, which is also in the address of its public page.
+    code: varchar('code', {length: 20}).notNull().unique(),
+    studentId: text('student_id').notNull().references(() => user.id, { onDelete: 'cascade' }),
+    // Empty once the course is deleted.
+    classId: integer('class_id').references(() => classes.id, { onDelete: 'set null' }),
+    learnerName: text('learner_name').notNull(),
+    courseName: varchar('course_name', {length: 255}).notNull(),
+    issuedAt: time('issued_at').defaultNow().notNull(),
+    // Set when an admin cancels it.
+    revokedAt: time('revoked_at'),
+}, (table) => [
+    unique('certificates_student_id_class_id_unique').on(table.studentId, table.classId),
+    index('certificates_class_id_idx').on(table.classId),
+]);
+
 // ---- Communication ----
 
 // People can delete their account without tearing holes in a conversation, so their posts stay.

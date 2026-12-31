@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { db } from '../db';
 import { classes, lessonFiles, lessonProgress, lessons, lessonStatusEnum, modules, quizzes } from '../db/schema';
 import { lockClass, visibleTo } from '../lib/class-access';
+import { certificateCode } from '../lib/certificates';
 import { MAX_FILE_BYTES } from '../lib/file-types';
 import { HttpError, orderSchema, parseId, requireSameItems } from '../lib/http';
 import { cleanLessonHtml, parseVideoUrl } from '../lib/lesson-content';
@@ -90,7 +91,9 @@ router.get('/classes/:id/content', async (req, res) => {
                 .where(eq(lessonProgress.studentId, currentUser.id))
             : [],
         isStudent
-            ? db.select({ at: completedAt(classId, currentUser.id) }).from(classes).where(eq(classes.id, classId))
+            ? db.select({
+                at: completedAt(classId, currentUser.id), certificateCode: certificateCode(classId, currentUser.id),
+            }).from(classes).where(eq(classes.id, classId))
             : [],
     ]);
 
@@ -106,7 +109,12 @@ router.get('/classes/:id/content', async (req, res) => {
         // Students don't need to see modules that are still being prepared.
         .filter((module) => !isStudent || module.lessons.length > 0 || module.quizzes.length > 0);
 
-    res.json({ data: { id: classId, modules: data, completedAt: completion?.at ?? null } });
+    res.json({
+        data: {
+            id: classId, modules: data,
+            completedAt: completion?.at ?? null, certificateCode: completion?.certificateCode ?? null,
+        },
+    });
 });
 
 router.post('/classes/:id/modules', staff, async (req, res) => {

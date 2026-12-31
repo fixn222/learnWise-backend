@@ -57,6 +57,13 @@
       "when": 1798739870739,
       "tag": "0007_quizzes_and_completion",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1798745288044,
+      "tag": "0008_certificates",
+      "breakpoints": true
     }
   ]
 }

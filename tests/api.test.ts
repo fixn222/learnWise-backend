@@ -1925,3 +1925,98 @@ test('course quizzes can always be passed, and only staff manage them', async ()
     assert.equal(await about(), 0);
     assert.equal((await t.get(`/api/quizzes/${quiz.id}`)).status, 404);
 });
+
+// ---- Certificates ----
+
+test('certificate: earned once, emailed, public, and unchanged when the course changes', async () => {
+    const cls = await openCourse({ name: 'Knots 101' });
+    const l = await learner('graduate', cls.id);
+    const complete = () => put(l.cookie, `/api/lessons/${cls.lesson}/completion`, {});
+    const mine = async () => (await l.get('/api/certificates')).json.data;
+    assert.deepEqual(await mine(), []);
+
+    // Sent twice at the same time, it's still one certificate and one email.
+    await Promise.all([complete(), complete()]);
+    const [cert, ...rest] = await mine();
+    assert.equal(rest.length, 0);
+    assert.match(cert.code, /^LW(-[A-HJKMNP-Z2-9]{4}){3}$/);
+    assert.deepEqual([cert.learnerName, cert.courseName, cert.revokedAt, cert.email], ['graduate', 'Knots 101', null, undefined]);
+    assert.ok(lastLink(l.email, 'Your certificate').endsWith(`/certificates/${cert.code}`));
+    assert.equal(emails.filter((m) => m.includes(`To: ${l.email}`) && m.includes('Your certificate')).length, 1);
+    assert.equal((await l.get(`/api/classes/${cls.id}/content`)).json.data.certificateCode, cert.code);
+    assert.equal((await l.get(`/api/classes/${cls.id}`)).json.data.certificateCode, cert.code);
+
+    const path = `/api/certificates/${cert.code}`;
+    const seen = (await guest.get(path)).json.data;
+    assert.deepEqual(seen, {
+        id: cert.code, code: cert.code, revokedAt: null, learnerName: 'graduate', courseName: 'Knots 101',
+        issuedAt: cert.issuedAt, isMine: false,
+    }, 'nothing private, such as an email address');
+    assert.equal((await l.get(path)).json.data.isMine, true);
+    assert.equal((await guest.get(`/api/certificates/${cert.code.toLowerCase()}`)).status, 200, 'typed in small letters');
+    for (const wrong of ['LW-AAAA-AAAA-AAAA', 'nonsense', '%00', '1']) {
+        assert.equal((await guest.get(`/api/certificates/${wrong}`)).status, 404, wrong);
+    }
+
+    // Renaming the account or the course, leaving, and deleting the course change nothing.
+    await db.update(user).set({ name: 'Someone Else' }).where(eq(user.id, l.id));
+    await api(admin.cookie).patch(`/api/classes/${cls.id}`, { name: 'Ropes' });
+    await l.get(`/api/classes/${cls.id}/content`);
+    await l.del(`/api/classes/${cls.id}/students/${l.id}`);
+    assert.equal((await api(admin.cookie).del(`/api/classes/${cls.id}`)).status, 200);
+    assert.deepEqual((await guest.get(path)).json.data, seen);
+    assert.equal((await mine()).length, 1);
+
+    const pdf = await fetch(`${base}${path}/pdf`);
+    assert.deepEqual([pdf.status, pdf.headers.get('content-type')], [200, 'application/pdf']);
+    assert.match(pdf.headers.get('content-disposition')!, new RegExp(`attachment; filename="LearnWise-${cert.code}.pdf"`));
+    assert.equal(Buffer.from(await pdf.arrayBuffer()).subarray(0, 5).toString(), '%PDF-');
+
+    // A deleted account takes its certificates with it.
+    assert.equal((await api(admin.cookie).del(`/api/users/${l.id}`)).status, 200);
+    assert.equal((await guest.get(path)).status, 404);
+});
+
+test('certificates: only admins cancel, bring back and correct them', async () => {
+    const cls = await openCourse();
+    const l = await learner('cancelled', cls.id);
+    const other = await learner('curious', cls.id);
+    await put(l.cookie, `/api/lessons/${cls.lesson}/completion`, {});
+    const { code } = (await l.get('/api/certificates')).json.data[0];
+    const path = `/api/certificates/${code}`;
+    const a = api(admin.cookie);
+
+    assert.deepEqual((await other.get('/api/certificates')).json.data, [], 'only your own');
+    assert.equal((await guest.get('/api/certificates')).status, 401);
+    assert.equal((await api(teacher.cookie).get('/api/certificates')).status, 403);
+    for (const who of [l, api(teacher.cookie)]) assert.equal((await who.patch(path, { learnerName: 'Dr Fake' })).status, 403);
+    assert.equal((await call('PATCH', path, { body: { revoked: false } })).status, 401);
+    const found = (await a.get(`/api/certificates?search=${code}`)).json;
+    assert.deepEqual([found.pagination.total, found.data[0].email], [1, l.email]);
+
+    assert.equal((await a.patch(path, {})).status, 400);
+    assert.equal((await a.patch(path, { learnerName: 'x' })).status, 400);
+    assert.equal((await a.patch(path, { learnerName: 'Correct Name' })).status, 200);
+    assert.equal((await guest.get(path)).json.data.learnerName, 'Correct Name');
+
+    const cancelledAt = (await a.patch(path, { revoked: true })).json.data.revokedAt;
+    assert.equal((await a.patch(path, { revoked: true })).json.data.revokedAt, cancelledAt);
+    assert.deepEqual((await guest.get(path)).json.data, { id: code, code, revokedAt: cancelledAt });
+    assert.equal((await guest.get(`${path}/pdf`)).status, 410);
+    // Opening the course again doesn't give them a new one.
+    const content = (await l.get(`/api/classes/${cls.id}/content`)).json.data;
+    assert.ok(content.completedAt);
+    assert.equal(content.certificateCode, null);
+    assert.equal((await l.get('/api/certificates')).json.data.length, 1);
+
+    assert.equal((await a.patch(path, { revoked: false })).json.data.revokedAt, null);
+    assert.equal((await guest.get(`${path}/pdf`)).status, 200);
+});
+
+test('people who completed a course before certificates existed get theirs on their next visit', async () => {
+    const cls = await openCourse();
+    const l = await learner('early-bird', cls.id);
+    const { courseCompletions } = await import('../src/db/schema');
+    await db.insert(courseCompletions).values({ classId: cls.id, studentId: l.id });
+    assert.ok((await l.get(`/api/classes/${cls.id}/content`)).json.data.certificateCode, 'also with a newer lesson left to do');
+});

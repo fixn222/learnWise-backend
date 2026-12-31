@@ -7,6 +7,7 @@ import {
     classes, classStatusEnum, courseLevelEnum, departments, enrollments, lessons, modules, subjects, user,
 } from '../db/schema';
 import { filesInClassAssignments } from '../lib/assignments';
+import { certificateCode } from '../lib/certificates';
 import { lockClass, lockStudent, visibleTo, type CurrentUser, type Tx } from '../lib/class-access';
 import { contains, HttpError, paginate, paginationSchema, parseId, searchSchema } from '../lib/http';
 import { completedLessonCount, filesInClass, publishedLessonCount } from '../lib/lessons';
@@ -77,6 +78,7 @@ const selectClasses = (currentUser: CurrentUser) => {
                     passedQuizCount: passedQuizCount(classes.id, currentUser.id),
                     nextStep: nextStep(classes.id, currentUser.id),
                     completedAt: completedAt(classes.id, currentUser.id),
+                    certificateCode: certificateCode(classes.id, currentUser.id),
                 }
                 : {}),
         })

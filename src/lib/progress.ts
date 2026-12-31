@@ -3,6 +3,7 @@ import { db } from '../db';
 import {
     attemptAnswers, classes, courseCompletions, enrollments, lessonProgress, lessons, modules, questions, quizAttempts, quizzes,
 } from '../db/schema';
+import { issueCertificate } from './certificates';
 import { completedLessonCount, publishedLessonCount } from './lessons';
 import { awardedPoints, finishedAttempts } from './quizzes';
 
@@ -59,7 +60,7 @@ export const completedAt = (classId: Id, studentId: StudentId) =>
 
 /**
  * Remembers that a learner finished: every lesson completed and every quiz passed. It's never taken
- * back, so lessons added later don't undo it. Safe to call at any time.
+ * back, so lessons added later don't undo it. They also get their certificate. Safe to call at any time.
  */
 export const recordCompletion = async (classId: number, studentId: string) => {
     const [progress] = await db
@@ -68,12 +69,17 @@ export const recordCompletion = async (classId: number, studentId: string) => {
             completed: completedLessonCount(classId, studentId),
             quizzes: requiredQuizCount(classId),
             passed: passedQuizCount(classId, studentId),
+            completedAt: completedAt(classId, studentId),
         })
         .from(enrollments)
         // The join also makes Drizzle write out table names, which the counts above need.
         .innerJoin(classes, eq(enrollments.classId, classes.id))
         .where(and(eq(enrollments.classId, classId), eq(enrollments.studentId, studentId)));
-    if (!progress || progress.lessons === 0) return;
-    if (progress.completed < progress.lessons || progress.passed < progress.quizzes) return;
-    await db.insert(courseCompletions).values({ classId, studentId }).onConflictDoNothing();
+    if (!progress) return;
+    if (!progress.completedAt) {
+        if (progress.lessons === 0) return;
+        if (progress.completed < progress.lessons || progress.passed < progress.quizzes) return;
+        await db.insert(courseCompletions).values({ classId, studentId }).onConflictDoNothing();
+    }
+    await issueCertificate(classId, studentId);
 };
