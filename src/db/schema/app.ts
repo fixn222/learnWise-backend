@@ -1,10 +1,8 @@
 import {
     boolean,
-    check,
     date,
     integer,
     jsonb,
-    numeric,
     pgEnum,
     pgTable,
     text,
@@ -14,7 +12,7 @@ import {
     index,
     primaryKey
 } from "drizzle-orm/pg-core";
-import {relations, sql} from "drizzle-orm";
+import {relations} from "drizzle-orm";
 import {user} from "./auth.js";
 
 export const courseLevelEnum = pgEnum('course_level', ['beginner', 'intermediate', 'advanced']);
@@ -45,20 +43,18 @@ export const subjects = pgTable('subjects', {
 export const classes = pgTable('classes', {
     id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
     subjectId: integer('subject_id').notNull().references(() => subjects.id, { onDelete: 'cascade' }),
+    // The admin who runs the course.
     teacherId: text('teacher_id').notNull().references(() => user.id, { onDelete: 'restrict' }),
-    inviteCode: text('invite_code').notNull().unique(),
     name: varchar('name', {length: 255}).notNull(),
     // Not used any more: a leftover from when banners were in Cloudinary.
     bannerCldPubId: text('banner_cld_pub_id'),
     bannerUrl: text('banner_url'),
     description: text('description'),
-    capacity: integer('capacity').default(50).notNull(),
     status: classStatusEnum('status').default('active').notNull(),
     // In the public catalogue since then. Empty means hidden.
     publishedAt: timestamp('published_at', { withTimezone: true }),
     level: courseLevelEnum('level').default('beginner').notNull(),
     estimatedHours: integer('estimated_hours'),
-    schedules: jsonb('schedules').$type<any[]>().default([]).notNull(),
     ...timestamps
 }, (table) => [
     index('classes_subject_id_idx').on(table.subjectId),
@@ -126,82 +122,25 @@ export const lessonProgress = pgTable('lesson_progress', {
     index('lesson_progress_lesson_id_idx').on(table.lessonId),
 ]);
 
-// ---- Assignments ----
-
-export const workStatusEnum = pgEnum('work_status', ['draft', 'published']);
-export const questionTypeEnum = pgEnum('question_type', ['multiple_choice', 'true_false', 'short_answer']);
-
-const time = (name: string) => timestamp(name, { withTimezone: true });
-/** Marks can be fractions, such as 7.5. */
-const marks = (name: string) => numeric(name, { precision: 7, scale: 2, mode: 'number' });
-
-export const assignments = pgTable('assignments', {
-    id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
-    classId: integer('class_id').notNull().references(() => classes.id, { onDelete: 'cascade' }),
-    title: varchar('title', {length: 255}).notNull(),
-    // HTML, cleaned by lib/lesson-content.ts before it is saved.
-    instructions: text('instructions').default('').notNull(),
-    points: integer('points').default(100).notNull(),
-    dueAt: time('due_at'),
-    status: workStatusEnum('status').default('draft').notNull(),
-    ...timestamps
-}, (table) => [
-    index('assignments_class_id_idx').on(table.classId),
-]);
-
-export const assignmentFiles = pgTable('assignment_files', {
-    id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
-    assignmentId: integer('assignment_id').notNull().references(() => assignments.id, { onDelete: 'cascade' }),
-    name: varchar('name', {length: 255}).notNull(),
-    size: integer('size').notNull(),
-    storageKey: text('storage_key').notNull().unique(),
-}, (table) => [
-    index('assignment_files_assignment_id_idx').on(table.assignmentId),
-]);
-
-/** One student's work on one assignment. It's a private draft until submittedAt is set. */
-export const submissions = pgTable('submissions', {
-    id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
-    assignmentId: integer('assignment_id').notNull().references(() => assignments.id, { onDelete: 'cascade' }),
-    studentId: text('student_id').notNull().references(() => user.id, { onDelete: 'cascade' }),
-    // Plain text, unlike the instructions.
-    content: text('content').default('').notNull(),
-    submittedAt: time('submitted_at'),
-    grade: marks('grade'),
-    feedback: text('feedback').default('').notNull(),
-    ...timestamps
-}, (table) => [
-    unique('submissions_assignment_id_student_id_unique').on(table.assignmentId, table.studentId),
-    index('submissions_student_id_idx').on(table.studentId),
-]);
-
-export const submissionFiles = pgTable('submission_files', {
-    id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
-    submissionId: integer('submission_id').notNull().references(() => submissions.id, { onDelete: 'cascade' }),
-    name: varchar('name', {length: 255}).notNull(),
-    size: integer('size').notNull(),
-    storageKey: text('storage_key').notNull().unique(),
-}, (table) => [
-    index('submission_files_submission_id_idx').on(table.submissionId),
-]);
-
 // ---- Quizzes ----
 
+export const workStatusEnum = pgEnum('work_status', ['draft', 'published']);
+export const questionTypeEnum = pgEnum('question_type', ['multiple_choice', 'true_false']);
+
+const time = (name: string) => timestamp(name, { withTimezone: true });
 export const quizzes = pgTable('quizzes', {
     id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
     classId: integer('class_id').notNull().references(() => classes.id, { onDelete: 'cascade' }),
-    // Quizzes in a module have to be passed to finish the course. Others only count for grades.
-    moduleId: integer('module_id').references(() => modules.id, { onDelete: 'cascade' }),
+    // Every published quiz has to be passed to finish the course.
+    moduleId: integer('module_id').notNull().references(() => modules.id, { onDelete: 'cascade' }),
     title: varchar('title', {length: 255}).notNull(),
     instructions: text('instructions').default('').notNull(),
     // A percentage of the points.
     passMark: integer('pass_mark').default(70).notNull(),
     // How long to wait after an attempt before the next one.
     retryWaitMinutes: integer('retry_wait_minutes').default(0).notNull(),
-    // Empty means no limit, for all three of these.
+    // Empty means no limit.
     timeLimitMinutes: integer('time_limit_minutes'),
-    maxAttempts: integer('max_attempts').default(1),
-    closesAt: time('closes_at'),
     shuffle: boolean('shuffle').default(false).notNull(),
     status: workStatusEnum('status').default('draft').notNull(),
     ...timestamps
@@ -210,24 +149,19 @@ export const quizzes = pgTable('quizzes', {
     index('quizzes_module_id_idx').on(table.moduleId),
 ]);
 
-/** A question in a quiz, or in a teacher's question bank. Reusing one makes a copy. */
 export const questions = pgTable('questions', {
     id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
-    quizId: integer('quiz_id').references(() => quizzes.id, { onDelete: 'cascade' }),
-    ownerId: text('owner_id').references(() => user.id, { onDelete: 'cascade' }),
+    quizId: integer('quiz_id').notNull().references(() => quizzes.id, { onDelete: 'cascade' }),
     type: questionTypeEnum('type').notNull(),
     prompt: text('prompt').notNull(),
     points: integer('points').default(1).notNull(),
     options: jsonb('options').$type<string[]>().default([]).notNull(),
-    // Position in options. Empty for short answers, which the teacher marks.
-    correctOption: integer('correct_option'),
-    sampleAnswer: text('sample_answer'),
+    // Position in options.
+    correctOption: integer('correct_option').notNull(),
     position: integer('position').default(0).notNull(),
     ...timestamps
 }, (table) => [
     index('questions_quiz_id_idx').on(table.quizId),
-    index('questions_owner_id_idx').on(table.ownerId),
-    check('questions_quiz_or_bank', sql`(${table.quizId} is null) <> (${table.ownerId} is null)`),
 ]);
 
 export const quizAttempts = pgTable('quiz_attempts', {
@@ -250,9 +184,6 @@ export const attemptAnswers = pgTable('attempt_answers', {
     attemptId: integer('attempt_id').notNull().references(() => quizAttempts.id, { onDelete: 'cascade' }),
     questionId: integer('question_id').notNull().references(() => questions.id, { onDelete: 'cascade' }),
     choice: integer('choice'),
-    text: text('text'),
-    // Only for short answers. Other marks are worked out from the choice.
-    points: marks('points'),
 }, (table) => [
     primaryKey({ columns: [table.attemptId, table.questionId] }),
     index('attempt_answers_question_id_idx').on(table.questionId),
@@ -331,8 +262,7 @@ export const replies = pgTable('replies', {
 ]);
 
 export const notificationKindEnum = pgEnum('notification_kind', [
-    'announcement', 'lesson', 'assignment', 'quiz', 'assignment_grade', 'quiz_grade',
-    'assignment_due', 'quiz_due', 'discussion', 'reply',
+    'announcement', 'lesson', 'quiz', 'discussion', 'reply',
 ]);
 
 /** One thing to tell one person. See lib/notifications.ts. */
@@ -344,7 +274,6 @@ export const notifications = pgTable('notifications', {
     // The id of the lesson, quiz, discussion and so on. Which table it's in depends on the kind.
     refId: integer('ref_id').notNull(),
     title: varchar('title', {length: 255}).notNull(),
-    dueAt: time('due_at'),
     createdAt: time('created_at').defaultNow().notNull(),
     readAt: time('read_at'),
     emailedAt: time('emailed_at'),
@@ -409,8 +338,6 @@ export type NewEnrollment = typeof enrollments.$inferInsert;
 export type Module = typeof modules.$inferSelect;
 export type Lesson = typeof lessons.$inferSelect;
 export type LessonFile = typeof lessonFiles.$inferSelect;
-export type Assignment = typeof assignments.$inferSelect;
-export type Submission = typeof submissions.$inferSelect;
 export type Quiz = typeof quizzes.$inferSelect;
 export type Question = typeof questions.$inferSelect;
 export type QuizAttempt = typeof quizAttempts.$inferSelect;

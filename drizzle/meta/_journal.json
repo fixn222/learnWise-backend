@@ -64,6 +64,13 @@
       "when": 1798745288044,
       "tag": "0008_certificates",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1798747724789,
+      "tag": "0009_remove_school_features",
+      "breakpoints": true
     }
   ]
 }

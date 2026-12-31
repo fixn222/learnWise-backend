@@ -12,9 +12,6 @@ import usersRouter from './routes/users.route';
 import classesRouter from './routes/classes.route';
 import coursesRouter from './routes/courses.route';
 import certificatesRouter from './routes/certificates.route';
-import assignmentsRouter from './routes/assignments.route';
-import gradesRouter from './routes/grades.route';
-import calendarRouter from './routes/calendar.route';
 import communicationRouter from './routes/communication.route';
 import notificationsRouter from './routes/notifications.route';
 import lessonsRouter from './routes/lessons.route';
@@ -51,8 +48,7 @@ app.use('/api/users', usersRouter);
 app.use('/api/classes', requireRole(), classesRouter);
 app.use(
     '/api', requireRole(),
-    lessonsRouter, assignmentsRouter, quizzesRouter, gradesRouter,
-    communicationRouter, notificationsRouter, calendarRouter
+    lessonsRouter, quizzesRouter, communicationRouter, notificationsRouter
 );
 
 app.use(notFound);

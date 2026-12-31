@@ -29,7 +29,7 @@ const isEnrolled = (userId: string) =>
             .where(and(eq(enrollments.classId, classes.id), eq(enrollments.studentId, userId)))
     );
 
-// Named one by one, so private things such as the invite code can't slip through.
+// Named one by one, so private things can't slip through.
 const selectCourses = (currentUser: CurrentUser | undefined) =>
     db
         .select({
@@ -135,7 +135,7 @@ router.get('/:id', async (req, res) => {
     res.json({ data: { ...course, modules: outline } });
 });
 
-// Safe to send twice. There's no code and no limit on places; leaving is the same as for any class.
+// Safe to send twice. Leaving is in classes.route.ts.
 router.post('/:id/enrolment', requireRole('student'), async (req, res) => {
     const id = parseId(req.params.id);
     const studentId = req.user!.id;

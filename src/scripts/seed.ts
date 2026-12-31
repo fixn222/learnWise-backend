@@ -4,7 +4,7 @@ import { eq, inArray } from 'drizzle-orm';
 import { env } from '../config/env';
 import { db, pool } from '../db';
 import {
-    account, announcements, assignments, classes, departments, discussions, enrollments, lessons, modules, questions,
+    account, announcements, classes, departments, discussions, enrollments, lessons, modules, questions,
     quizzes, replies, subjects, user,
 } from '../db/schema';
 import { auth } from '../lib/auth';
@@ -17,8 +17,6 @@ const PASSWORD = 'learnwise-demo';
 
 const people = [
     { name: 'Demo Admin', email: 'admin@learnwise.test', role: 'admin' },
-    { name: 'Tara Teacher', email: 'teacher@learnwise.test', role: 'teacher' },
-    { name: 'Theo Teacher', email: 'teacher2@learnwise.test', role: 'teacher' },
     { name: 'Sam Student', email: 'student@learnwise.test', role: 'student' },
     { name: 'Sofia Student', email: 'student2@learnwise.test', role: 'student' },
 ] as const;
@@ -39,8 +37,8 @@ const subjectRows = [
 ];
 
 const classRows = [
-    { subject: 'CS101', teacher: 'teacher@learnwise.test', inviteCode: 'DEMOCS22', name: 'Intro to CS - Section A', day: 'Monday' },
-    { subject: 'MATH101', teacher: 'teacher2@learnwise.test', inviteCode: 'DEMOMA22', name: 'Calculus I - Section A', day: 'Tuesday' },
+    { subject: 'CS101', name: 'Intro to CS - Section A' },
+    { subject: 'MATH101', name: 'Calculus I - Section A' },
 ];
 
 const need = <T>(map: Map<string, T>, key: string): T => {
@@ -76,17 +74,17 @@ await db.transaction(async (tx) => {
         .onConflictDoNothing();
     const subjectIds = new Map((await tx.select().from(subjects)).map((s) => [s.code, s.id]));
 
-    const created = await tx
+    // Names aren't unique in the database, so look before adding.
+    const existing = new Set((await tx.select({ name: classes.name }).from(classes)).map((c) => c.name));
+    const missing = classRows.filter((c) => !existing.has(c.name));
+    const created = missing.length === 0 ? [] : await tx
         .insert(classes)
-        .values(classRows.map((c) => ({
+        .values(missing.map((c) => ({
             name: c.name,
-            inviteCode: c.inviteCode,
-            description: 'A demo class.',
+            description: 'A demo course.',
             subjectId: need(subjectIds, c.subject),
-            teacherId: need(userIds, c.teacher),
-            schedules: [{ day: c.day, startTime: '09:00', endTime: '10:30' }],
+            teacherId: need(userIds, 'admin@learnwise.test'),
         })))
-        .onConflictDoNothing()
         .returning({ id: classes.id });
 
     if (created.length > 0) {
@@ -97,7 +95,7 @@ await db.transaction(async (tx) => {
     }
 
     // Lessons for the demo CS class, unless someone has already added some.
-    const [demoClass] = await tx.select({ id: classes.id }).from(classes).where(eq(classes.inviteCode, 'DEMOCS22'));
+    const [demoClass] = await tx.select({ id: classes.id }).from(classes).where(eq(classes.name, classRows[0]!.name));
     if (demoClass && !(await tx.$count(modules, eq(modules.classId, demoClass.id)))) {
         const [basics, loops] = await tx
             .insert(modules)
@@ -143,8 +141,8 @@ await db.transaction(async (tx) => {
     if (demoClass && !(await tx.$count(announcements, eq(announcements.classId, demoClass.id)))) {
         await tx.insert(announcements).values({
             classId: demoClass.id,
-            authorId: need(userIds, 'teacher@learnwise.test'),
-            title: 'Welcome to the class',
+            authorId: need(userIds, 'admin@learnwise.test'),
+            title: 'Welcome to the course',
             content: 'Start with the first lesson, then try the quiz. Ask anything in Discussions.',
         });
         const [topic] = await tx
@@ -158,32 +156,24 @@ await db.transaction(async (tx) => {
             .returning({ id: discussions.id });
         await tx.insert(replies).values({
             discussionId: topic!.id,
-            authorId: need(userIds, 'teacher@learnwise.test'),
+            authorId: need(userIds, 'admin@learnwise.test'),
             content: 'VS Code is free and works well. Any text editor is fine though.',
         });
     }
 
-    // An assignment and a quiz, unless the class already has some.
-    const hasWork = demoClass
-        && ((await tx.$count(assignments, eq(assignments.classId, demoClass.id)))
-            || (await tx.$count(quizzes, eq(quizzes.classId, demoClass.id))));
-    if (demoClass && !hasWork) {
-        await tx.insert(assignments).values({
-            classId: demoClass.id,
-            title: 'Your first program',
-            instructions: '<p>Write a program that asks for a name and says hello. Hand in your code.</p>',
-            points: 20,
-            dueAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
-            status: 'published',
-        });
+    // A quiz at the end of the first module, unless the course already has one.
+    const [firstModule] = demoClass
+        ? await tx.select({ id: modules.id }).from(modules).where(eq(modules.classId, demoClass.id)).orderBy(modules.position).limit(1)
+        : [];
+    if (demoClass && firstModule && !(await tx.$count(quizzes, eq(quizzes.classId, demoClass.id)))) {
         const [quiz] = await tx
             .insert(quizzes)
             .values({
                 classId: demoClass.id,
+                moduleId: firstModule.id,
                 title: 'Variables quiz',
-                instructions: '<p>Three quick questions.</p>',
+                instructions: '<p>Two quick questions.</p>',
                 timeLimitMinutes: 10,
-                maxAttempts: 2,
                 status: 'published',
             })
             .returning({ id: quizzes.id });
@@ -195,11 +185,6 @@ await db.transaction(async (tx) => {
             {
                 quizId: quiz!.id, type: 'true_false', position: 2, points: 1, correctOption: 0,
                 prompt: "A variable's value can change.", options: ['True', 'False'],
-            },
-            {
-                quizId: quiz!.id, type: 'short_answer', position: 3, points: 2,
-                prompt: 'Why use a variable instead of typing the value again?',
-                sampleAnswer: 'You only change it in one place, and the name explains what it means.',
             },
         ]);
     }

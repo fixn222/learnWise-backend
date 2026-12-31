@@ -15,7 +15,6 @@ const baseRules = [
 // Requests per minute. One page can make several requests.
 const LIMITS: Record<RateLimitRole, number> = {
     admin: 300,
-    teacher: 200,
     student: 200,
     guest: 60,
 };
@@ -30,7 +29,6 @@ const userClient = (max: number) =>
 
 export const userClients = {
     admin: userClient(LIMITS.admin),
-    teacher: userClient(LIMITS.teacher),
     student: userClient(LIMITS.student),
 };
 

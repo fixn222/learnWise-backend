@@ -5,11 +5,9 @@ import { z } from "zod";
 import { classes, enrollments, roleEnum, user } from "../db/schema";
 import { db } from "../db";
 import { env } from "../config/env";
-import { filesFromStudent } from "../lib/assignments";
 import { auth } from "../lib/auth";
 import { contains, HttpError, paginate, paginationSchema, searchSchema } from "../lib/http";
 import { forgetAllClasses } from "../lib/notifications";
-import { removeStoredFiles } from "../lib/storage";
 import { requireRole } from "../middleware/auth";
 
 const router = express.Router();
@@ -68,7 +66,7 @@ router.post("/", async (req, res) => {
     res.status(201).json({ data });
 });
 
-// Change a user's name or role, e.g. promote a student to teacher
+// Change a user's name or role, e.g. make a learner an admin
 router.patch("/:id", async (req, res) => {
     const body = z.object({ name, role }).partial().parse(req.body);
     const id = req.params.id;
@@ -83,10 +81,10 @@ router.patch("/:id", async (req, res) => {
             if (id === req.user?.id) throw new HttpError(409, "You can't change your own role.");
 
             if (await tx.$count(classes, eq(classes.teacherId, id))) {
-                throw new HttpError(409, 'Reassign this teacher\'s classes before changing their role.');
+                throw new HttpError(409, 'Give this admin\'s courses to someone else before changing their role.');
             }
             if (await tx.$count(enrollments, eq(enrollments.studentId, id))) {
-                throw new HttpError(409, 'Remove this student from their classes before changing their role.');
+                throw new HttpError(409, 'Remove this learner from their courses before changing their role.');
             }
         }
 
@@ -103,17 +101,15 @@ router.delete("/:id", async (req, res) => {
     const id = req.params.id;
     if (id === req.user?.id) throw new HttpError(409, "You can't delete your own account.");
 
-    const { data, files } = await db.transaction(async (tx) => {
+    const data = await db.transaction(async (tx) => {
         const [target] = await tx.select().from(user).where(eq(user.id, id)).for('update');
         if (!target) throw new HttpError(404, 'User not found.');
         if (await tx.$count(classes, eq(classes.teacherId, id))) {
-            throw new HttpError(409, 'Reassign this teacher\'s classes before deleting them.');
+            throw new HttpError(409, 'Give this admin\'s courses to someone else before deleting them.');
         }
-        const files = await filesFromStudent(tx, id);
         await tx.delete(user).where(eq(user.id, id));
-        return { data: target, files };
+        return target;
     });
-    await removeStoredFiles(files);
 
     res.json({ data });
 });
