@@ -4,7 +4,7 @@ import { and, asc, count, desc, eq, exists, ilike, inArray, max, sql, sum } from
 import { z } from 'zod';
 import { db } from '../db';
 import {
-    attemptAnswers, enrollments, questions, questionTypeEnum, quizAttempts, quizzes, user, workStatusEnum,
+    attemptAnswers, enrollments, lessons, questions, questionTypeEnum, quizAttempts, quizzes, user, workStatusEnum,
     type Question, type Quiz, type QuizAttempt,
 } from '../db/schema';
 import { lockClass, type CurrentUser, type Tx } from '../lib/class-access';
@@ -12,10 +12,12 @@ import {
     contains, HttpError, orderSchema, paginate, paginationSchema, parseId, requireSameItems, searchSchema,
 } from '../lib/http';
 import { cleanLessonHtml } from '../lib/lesson-content';
+import { lockModule } from '../lib/lessons';
 import { notify, removeNotifications, workChanged } from '../lib/notifications';
+import { recordCompletion } from '../lib/progress';
 import {
-    attemptScores, awardedPoints, findAttempt, findQuiz, hasAttempts, isClosed, isFinished,
-    lockAttempt, lockQuiz, mayShowAnswers, needsMarking, requireNoAttempts, saveAnswers,
+    attemptScores, awardedPoints, findAttempt, findQuiz, hasAttempts, isClosed, isFinished, isPassed,
+    lockAttempt, lockQuiz, mayShowAnswers, needsMarking, requireNoAttempts, retryAt, saveAnswers,
 } from '../lib/quizzes';
 import { requireRole } from '../middleware/auth';
 
@@ -33,6 +35,8 @@ const quizSchema = z
         timeLimitMinutes: z.number().int().min(1).max(600).nullable(),
         maxAttempts: z.number().int().min(1).max(100).nullable(),
         closesAt: z.iso.datetime({ offset: true }).transform((value) => new Date(value)).nullable(),
+        passMark: z.number().int().min(1).max(100),
+        retryWaitMinutes: z.number().int().min(0).max(10_080),
         shuffle: z.boolean(),
         status: z.enum(workStatusEnum.enumValues),
     })
@@ -98,6 +102,25 @@ router.post('/classes/:id/quizzes', staff, async (req, res) => {
     res.status(201).json({ data });
 });
 
+const DEFAULT_RETRY_WAIT_MINUTES = 10;
+
+// A quiz inside a module, which learners have to pass to finish the course.
+router.post('/modules/:id/quizzes', staff, async (req, res) => {
+    const moduleId = parseId(req.params.id);
+    const body = z.object({ title }).parse(req.body);
+
+    const data = await db.transaction(async (tx) => {
+        const { classId } = await lockModule(tx, moduleId, req.user!);
+        const [row] = await tx
+            .insert(quizzes)
+            .values({ ...body, classId, moduleId, maxAttempts: null, retryWaitMinutes: DEFAULT_RETRY_WAIT_MINUTES })
+            .returning();
+        return row;
+    });
+
+    res.status(201).json({ data });
+});
+
 // Staff get the questions with their answers. Students get their own attempts instead.
 router.get('/quizzes/:id', async (req, res) => {
     const currentUser = req.user!;
@@ -121,15 +144,21 @@ router.get('/quizzes/:id', async (req, res) => {
             .orderBy(asc(quizAttempts.number)),
     ]);
     const current = attempts.find((attempt) => !isFinished(attempt));
+    const finished = attempts.filter(isFinished);
+    const waitUntil = retryAt(quiz, finished);
+    const attemptsLeft = quiz.maxAttempts === null || attempts.length < quiz.maxAttempts;
 
     res.json({
         data: {
             ...common,
             ...totals,
             currentAttemptId: current?.id ?? null,
-            canStart: !current && !isClosed(quiz) && (quiz.maxAttempts === null || attempts.length < quiz.maxAttempts),
-            attempts: attempts.filter(isFinished).map(({ studentId, quizId, deadline, ...attempt }) => ({
-                ...attempt, submittedAt: attempt.submittedAt ?? deadline,
+            attemptsLeft,
+            retryAt: waitUntil,
+            canStart: !current && !isClosed(quiz) && attemptsLeft && !waitUntil,
+            passed: finished.some((attempt) => isPassed(attempt, quiz)),
+            attempts: finished.map(({ studentId, quizId, deadline, ...attempt }) => ({
+                ...attempt, submittedAt: attempt.submittedAt ?? deadline, passed: isPassed(attempt, quiz),
             })),
         },
     });
@@ -141,6 +170,10 @@ router.patch('/quizzes/:id', staff, async (req, res) => {
 
     const data = await db.transaction(async (tx) => {
         const before = await lockQuiz(tx, id, req.user!);
+        // Otherwise someone could get stuck, and never be able to finish the course.
+        if (before.moduleId !== null && (body.maxAttempts || body.closesAt)) {
+            throw new HttpError(409, "A quiz in a module can't close or limit attempts, because learners must pass it.");
+        }
         if (body.status === 'published' && !(await tx.$count(questions, eq(questions.quizId, id)))) {
             throw new HttpError(409, 'Add a question before publishing this quiz.');
         }
@@ -169,7 +202,16 @@ router.delete('/quizzes/:id', staff, async (req, res) => {
 
 // ---- Questions ----
 
-const addToQuiz = async (tx: Tx, quizId: number, rows: Omit<typeof questions.$inferInsert, 'quizId' | 'ownerId'>[]) => {
+/** Nobody marks short answers in open courses, so a quiz with one could never be passed. */
+const requireAutomaticMarking = (quiz: Quiz, rows: Pick<Question, 'type'>[]) => {
+    if (quiz.moduleId !== null && rows.some((row) => row.type === 'short_answer')) {
+        throw new HttpError(409, "A quiz in a module can't have short answers, because it's marked automatically.");
+    }
+};
+
+const addToQuiz = async (tx: Tx, quiz: Quiz, rows: Omit<typeof questions.$inferInsert, 'quizId' | 'ownerId'>[]) => {
+    const quizId = quiz.id;
+    requireAutomaticMarking(quiz, rows);
     await requireNoAttempts(tx, quizId);
     const [current] = await tx
         .select({ total: count(), last: max(questions.position) })
@@ -188,8 +230,7 @@ router.post('/quizzes/:id/questions', staff, async (req, res) => {
     const quizId = parseId(req.params.id);
     const body = questionSchema.parse(req.body);
     const [data] = await db.transaction(async (tx) => {
-        await lockQuiz(tx, quizId, req.user!);
-        return addToQuiz(tx, quizId, [body]);
+        return addToQuiz(tx, await lockQuiz(tx, quizId, req.user!), [body]);
     });
     res.status(201).json({ data });
 });
@@ -212,14 +253,14 @@ router.post('/quizzes/:id/questions/from-bank', staff, async (req, res) => {
     const quizId = parseId(req.params.id);
     const { ids } = z.object({ ids: z.array(z.number().int().positive()).min(1).max(MAX_QUESTIONS) }).parse(req.body);
     const data = await db.transaction(async (tx) => {
-        await lockQuiz(tx, quizId, req.user!);
+        const quiz = await lockQuiz(tx, quizId, req.user!);
         const rows = await tx
             .select(questionColumns)
             .from(questions)
             .where(and(eq(questions.ownerId, req.user!.id), inArray(questions.id, ids)));
         if (rows.length !== new Set(ids).size) throw new HttpError(404, 'Question not found.');
         const byId = new Map(rows.map(({ id, ...row }) => [id, row]));
-        return addToQuiz(tx, quizId, [...new Set(ids)].map((id) => byId.get(id)!));
+        return addToQuiz(tx, quiz, [...new Set(ids)].map((id) => byId.get(id)!));
     });
     res.status(201).json({ data: { added: data.length } });
 });
@@ -275,6 +316,7 @@ router.patch('/questions/:id', staff, async (req, res) => {
     const body = questionSchema.parse(req.body);
     const data = await db.transaction(async (tx) => {
         const { question, quiz } = await lockQuestion(tx, id, req.user!);
+        if (quiz) requireAutomaticMarking(quiz, [body]);
         // Saved answers refer to options by position.
         const reshaped = body.type !== question.type || body.options.length !== question.options.length;
         if (quiz && reshaped && (await hasAttempts(tx, quiz.id))) {
@@ -329,6 +371,11 @@ router.post('/quizzes/:id/attempts', student, async (req, res) => {
         if (isClosed(quiz)) throw new HttpError(409, 'This quiz is closed.');
         if (quiz.maxAttempts !== null && previous.length >= quiz.maxAttempts) {
             throw new HttpError(409, 'You have no attempts left.');
+        }
+        const waitUntil = retryAt(quiz, previous);
+        if (waitUntil) {
+            const minutes = Math.ceil((waitUntil.getTime() - Date.now()) / 60_000);
+            throw new HttpError(409, `You can try again in ${minutes} ${minutes === 1 ? 'minute' : 'minutes'}.`);
         }
 
         const rows = await tx
@@ -415,23 +462,39 @@ router.get('/attempts/:id', async (req, res) => {
         return;
     }
 
-    const [[score], used, [person]] = await Promise.all([
-        attemptScores(eq(quizAttempts.id, attempt.id)),
-        db.$count(quizAttempts, and(eq(quizAttempts.quizId, quiz.id), eq(quizAttempts.studentId, attempt.studentId))),
+    const [scores, [person], moduleLessons] = await Promise.all([
+        attemptScores(and(eq(quizAttempts.quizId, quiz.id), eq(quizAttempts.studentId, attempt.studentId))),
         db.select({ id: user.id, name: user.name }).from(user).where(eq(user.id, attempt.studentId)),
+        quiz.moduleId === null
+            ? []
+            : db
+                .select({ id: lessons.id, title: lessons.title })
+                .from(lessons)
+                .where(and(eq(lessons.moduleId, quiz.moduleId), eq(lessons.status, 'published')))
+                .orderBy(asc(lessons.position), asc(lessons.id)),
     ]);
-    const showAnswers = !isStudent || mayShowAnswers(quiz, used);
+    const score = scores.find((row) => row.id === attempt.id);
+    if (!score) throw new HttpError(404, 'Attempt not found.');
+    const passed = isPassed(score, quiz);
+    const inModule = quiz.moduleId !== null;
+    const passedBefore = scores.some((row) => isFinished(row) && isPassed(row, quiz));
+    const showAnswers = !isStudent || mayShowAnswers(quiz, scores.length) || (inModule && passedBefore);
+    // Until they pass, learners see which answers were wrong, but not what the right ones are.
+    const marked = rows.map((row) => ({ ...row, correctOption: null, sampleAnswer: null }));
 
     res.json({
         data: {
             ...common,
             submittedAt: attempt.submittedAt ?? attempt.deadline,
-            score: score!.score,
-            points: score!.points,
-            toMark: score!.toMark,
+            score: score.score,
+            points: score.points,
+            toMark: score.toMark,
+            passed,
+            passMark: quiz.passMark,
             student: person,
             showAnswers,
-            questions: showAnswers ? rows : [],
+            questions: showAnswers ? rows : inModule ? marked : [],
+            lessonsToReview: passed ? [] : moduleLessons,
         },
     });
 });
@@ -449,7 +512,7 @@ router.patch('/attempts/:id/answers', student, async (req, res) => {
 
 // Safe to send twice. Answers that arrive after the time is up are ignored.
 router.post('/attempts/:id/submit', student, async (req, res) => {
-    const { attempt } = await findAttempt(parseId(req.params.id), req.user!);
+    const { attempt, quiz } = await findAttempt(parseId(req.params.id), req.user!);
     const { answers } = answersSchema.parse(req.body ?? {});
     await db.transaction(async (tx) => {
         const locked = await lockAttempt(tx, attempt.id);
@@ -457,6 +520,7 @@ router.post('/attempts/:id/submit', student, async (req, res) => {
         await saveAnswers(tx, locked, answers);
         await tx.update(quizAttempts).set({ submittedAt: new Date() }).where(eq(quizAttempts.id, attempt.id));
     });
+    await recordCompletion(quiz.classId, req.user!.id);
     res.json({ data: { id: attempt.id } });
 });
 

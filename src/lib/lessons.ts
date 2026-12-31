@@ -18,13 +18,6 @@ export const completedLessonCount = (classId: number | AnyColumn, studentId: str
         where ${lessonProgress.lessonId} = ${lessons.id} and ${lessonProgress.studentId} = ${studentId}
     ))`.mapWith(Number);
 
-/** Where "Continue learning" goes: the first published lesson this student hasn't completed. */
-export const nextLessonId = (classId: AnyColumn, studentId: string) =>
-    sql<number | null>`(select ${lessons.id} ${publishedInClass(classId)} and not exists (
-        select 1 from ${lessonProgress}
-        where ${lessonProgress.lessonId} = ${lessons.id} and ${lessonProgress.studentId} = ${studentId}
-    ) order by ${modules.position}, ${modules.id}, ${lessons.position}, ${lessons.id} limit 1)`;
-
 /**
  * Finds a lesson the user may open. Students only see published lessons in classes they joined;
  * anything else looks like it doesn't exist.

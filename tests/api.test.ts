@@ -1699,7 +1699,7 @@ test('visitors see a course but nothing private in it', async () => {
     const res = await guest.get(`/api/courses/${cls.id}`);
     assert.equal(res.status, 200);
     const { data } = res.json;
-    assert.deepEqual(data.modules, [{ id: cls.module, title: 'Basics', lessons: [{ id: cls.lesson, title: 'First', hasVideo: true }] }]);
+    assert.deepEqual(data.modules, [{ id: cls.module, title: 'Basics', lessons: [{ id: cls.lesson, title: 'First', hasVideo: true }], quizzes: [] }]);
     assert.deepEqual([data.level, data.estimatedHours, data.lessonCount, data.learnerCount, data.enrolled], ['advanced', 12, 1, 0, false]);
     const everything = JSON.stringify([data, (await guest.get('/api/courses?limit=100')).json]);
     for (const secret of [cls.inviteCode, teacher.id, 'SECRET-TEXT', 'HIDDEN-DRAFT', 'EMPTY-MODULE', 'nykOeWgQcHM']) {
@@ -1743,11 +1743,11 @@ test('anyone can enrol, learn, leave and come back', async () => {
 
     const second = await makeLesson(cls.module, 'Second', published);
     const see = async () => (await l.get(`/api/courses/${cls.id}`)).json.data;
-    const next = async () => (await l.get('/api/classes')).json.data.find((c: any) => c.id === cls.id).nextLessonId;
-    assert.deepEqual([(await see()).enrolled, (await see()).learnerCount, await next()], [true, 3, cls.lesson]);
+    const next = async () => (await l.get('/api/classes')).json.data.find((c: any) => c.id === cls.id).nextStep;
+    assert.deepEqual([(await see()).enrolled, (await see()).learnerCount, await next()], [true, 3, { kind: 'lesson', id: cls.lesson }]);
     assert.equal((await l.get(`/api/lessons/${cls.lesson}`)).status, 200);
     await put(learners[0]!.cookie, `/api/lessons/${cls.lesson}/completion`, {});
-    assert.deepEqual([(await see()).completedCount, await next()], [1, second]);
+    assert.deepEqual([(await see()).completedCount, await next()], [1, { kind: 'lesson', id: second }]);
 
     // Hiding a course doesn't take it away from people who already started.
     await api(admin.cookie).patch(`/api/classes/${cls.id}`, { published: false });
@@ -1767,4 +1767,161 @@ test('admins can run a course themselves', async () => {
     const res = await api(admin.cookie).post('/api/classes', newClass({ capacity: undefined }));
     assert.equal(res.status, 201, JSON.stringify(res.json));
     assert.equal((await api(admin.cookie).get(`/api/classes/${res.json.data.id}`)).json.data.teacher.id, admin.id);
+});
+
+// ---- Course quizzes and completion ----
+
+const makeModuleQuiz = async (moduleId: number, over: object = {}, list: object[] = [MC, TF]) => {
+    const t = api(teacher.cookie);
+    const res = await t.post(`/api/modules/${moduleId}/quizzes`, { title: 'Check' });
+    assert.equal(res.status, 201, JSON.stringify(res.json));
+    const id = res.json.data.id as number;
+    const ids: number[] = [];
+    for (const q of list) ids.push((await t.post(`/api/quizzes/${id}/questions`, q)).json.data.id);
+    const saved = await t.patch(`/api/quizzes/${id}`, { status: 'published', ...over });
+    assert.equal(saved.status, 200, JSON.stringify(saved.json));
+    return { id, ids: ids as [number, number] };
+};
+const learner = async (name: string, classId: number) => {
+    const person = await createUser(name, 'student');
+    assert.equal((await api(person.cookie).post(`/api/courses/${classId}/enrolment`)).status, 201);
+    return { ...person, ...api(person.cookie) };
+};
+/** Takes a quiz with the given choices, and returns the attempt's id. */
+const take = async (cookie: string, quiz: { id: number; ids: number[] }, choices: number[]) => {
+    const started = await start(quiz.id, cookie);
+    assert.equal(started.status, 201, JSON.stringify(started.json));
+    const { id } = started.json.data;
+    const answers = quiz.ids.map((questionId, i) => ({ questionId, choice: choices[i] }));
+    assert.equal((await api(cookie).post(`/api/attempts/${id}/submit`, { answers })).status, 200);
+    return id as number;
+};
+
+test('course quiz: fail, wait, try again, pass, and the course is completed', async () => {
+    const cls = await openCourse();
+    const quiz = await makeModuleQuiz(cls.module);
+    const l = await learner('finisher', cls.id);
+    const mine = async () => (await l.get('/api/classes')).json.data.find((c: any) => c.id === cls.id);
+    const intro = async () => (await l.get(`/api/quizzes/${quiz.id}`)).json.data;
+
+    await put(l.cookie, `/api/lessons/${cls.lesson}/completion`, {});
+    let course = await mine();
+    assert.deepEqual(
+        [course.lessonCount, course.completedCount, course.quizCount, course.passedQuizCount, course.nextStep, course.completedAt],
+        [1, 1, 1, 0, { kind: 'quiz', id: quiz.id }, null]
+    );
+
+    // 2 of 3 points is 67%, just under the pass mark.
+    const failed = await take(l.cookie, quiz, [1, 1]);
+    const result = (await l.get(`/api/attempts/${failed}`)).json.data;
+    assert.deepEqual([result.passed, result.passMark, result.showAnswers], [false, 70, false]);
+    assert.deepEqual(result.lessonsToReview, [{ id: cls.lesson, title: 'First' }]);
+    assert.deepEqual(result.questions.map((q: any) => [q.choice, q.awarded, q.correctOption]), [[1, 2, null], [1, 0, null]]);
+
+    const waiting = await intro();
+    assert.deepEqual([waiting.passed, waiting.canStart, waiting.attempts[0].passed], [false, false, false]);
+    assert.ok(new Date(waiting.retryAt) > new Date());
+    const early = await start(quiz.id, l.cookie);
+    assert.equal(early.status, 409);
+    assert.match(early.json.message, /try again in 10 minutes/);
+
+    await db.update(quizAttempts).set({ submittedAt: new Date(Date.now() - 11 * 60_000) }).where(eq(quizAttempts.id, failed));
+    assert.deepEqual([(await intro()).canStart, (await intro()).retryAt], [true, null]);
+    const passed = await take(l.cookie, quiz, [1, 0]);
+    const good = (await l.get(`/api/attempts/${passed}`)).json.data;
+    assert.deepEqual([good.passed, good.showAnswers, good.questions[0].correctOption, good.lessonsToReview], [true, true, 1, []]);
+    assert.equal((await l.get(`/api/attempts/${failed}`)).json.data.showAnswers, true, 'older attempts show answers too');
+
+    course = await mine();
+    assert.deepEqual([course.passedQuizCount, course.nextStep], [1, null]);
+    assert.ok(course.completedAt);
+    assert.equal((await l.get(`/api/courses/${cls.id}`)).json.data.completedAt, course.completedAt);
+    assert.equal((await l.get(`/api/classes/${cls.id}/content`)).json.data.completedAt, course.completedAt);
+    const [row] = (await api(teacher.cookie).get(`/api/classes/${cls.id}/students`)).json.data;
+    assert.deepEqual([row.passedQuizCount, row.completedAt], [1, course.completedAt]);
+
+    // Later changes to the course, or leaving and coming back, don't take it away.
+    const extra = await makeLesson(cls.module, 'Extra', published);
+    assert.deepEqual([(await mine()).completedAt, (await mine()).nextStep], [course.completedAt, { kind: 'lesson', id: extra }]);
+    await l.del(`/api/classes/${cls.id}/students/${l.id}`);
+    await l.post(`/api/courses/${cls.id}/enrolment`);
+    assert.equal((await mine()).completedAt, course.completedAt);
+});
+
+test('a course is only completed when everything is done, in any order', async () => {
+    const cls = await openCourse();
+    const [one, two] = [await makeModuleQuiz(cls.module), await makeModuleQuiz(cls.module)];
+    await makeModuleQuiz(cls.module, { status: 'draft' });
+    await makeQuiz(cls.id);
+    const [a, b] = [await learner('order-a', cls.id), await learner('order-b', cls.id)];
+    const done = async (l: typeof a) => Boolean((await l.get(`/api/classes/${cls.id}/content`)).json.data.completedAt);
+
+    await take(a.cookie, one, [1, 0]);
+    await take(a.cookie, two, [1, 0]);
+    assert.equal(await done(a), false, 'the lesson is missing');
+    await put(a.cookie, `/api/lessons/${cls.lesson}/completion`, {});
+    assert.equal(await done(a), true, 'drafts and quizzes outside a module are not needed');
+    assert.equal(await done(b), false, 'only for the person who did it');
+
+    // Someone who only had a removed quiz left is finished as well.
+    await put(b.cookie, `/api/lessons/${cls.lesson}/completion`, {});
+    await take(b.cookie, one, [1, 0]);
+    assert.equal(await done(b), false);
+    await api(teacher.cookie).del(`/api/quizzes/${two.id}`);
+    assert.equal(await done(b), true);
+});
+
+test('running out of time counts what was saved, also for passing', async () => {
+    const cls = await openCourse();
+    const quiz = await makeModuleQuiz(cls.module, { timeLimitMinutes: 5 });
+    const l = await learner('slow', cls.id);
+    await put(l.cookie, `/api/lessons/${cls.lesson}/completion`, {});
+    const { id } = (await start(quiz.id, l.cookie)).json.data;
+    await l.patch(`/api/attempts/${id}/answers`, { answers: [{ questionId: quiz.ids[0], choice: 1 }, { questionId: quiz.ids[1], choice: 0 }] });
+    const course = async () => (await l.get(`/api/classes/${cls.id}`)).json.data;
+    assert.equal((await course()).passedQuizCount, 0, 'not while it is still being taken');
+    await db.update(quizAttempts).set({ deadline: new Date(Date.now() - 60_000) }).where(eq(quizAttempts.id, id));
+    assert.equal((await course()).passedQuizCount, 1);
+    await l.post(`/api/attempts/${id}/submit`);
+    assert.ok((await course()).completedAt);
+});
+
+test('course quizzes can always be passed, and only staff manage them', async () => {
+    const cls = await openCourse();
+    const quiz = await makeModuleQuiz(cls.module);
+    const t = api(teacher.cookie);
+    for (const change of [{ maxAttempts: 3 }, { closesAt: inDays(1) }]) {
+        assert.equal((await t.patch(`/api/quizzes/${quiz.id}`, change)).status, 409, JSON.stringify(change));
+    }
+    assert.equal((await t.patch(`/api/quizzes/${quiz.id}`, { maxAttempts: null, closesAt: null, passMark: 80, retryWaitMinutes: 0 })).status, 200);
+    for (const change of [{ passMark: 0 }, { passMark: 101 }, { retryWaitMinutes: -1 }]) {
+        assert.equal((await t.patch(`/api/quizzes/${quiz.id}`, change)).status, 400, JSON.stringify(change));
+    }
+    assert.equal((await t.post(`/api/quizzes/${quiz.id}/questions`, SHORT)).status, 409);
+    assert.equal((await t.patch(`/api/questions/${quiz.ids[0]}`, SHORT)).status, 409);
+    const banked = (await t.post('/api/questions', SHORT)).json.data.id;
+    assert.equal((await t.post(`/api/quizzes/${quiz.id}/questions/from-bank`, { ids: [banked] })).status, 409);
+
+    const l = await learner('quiz-visitor', cls.id);
+    assert.equal((await l.post(`/api/modules/${cls.module}/quizzes`, { title: 'Mine' })).status, 403);
+    const other = await createUser('quiz-teacher', 'teacher');
+    assert.equal((await api(other.cookie).post(`/api/modules/${cls.module}/quizzes`, { title: 'Mine' })).status, 404);
+
+    // No wait: straight to the next attempt.
+    await take(l.cookie, quiz, [0, 0]);
+    await take(l.cookie, quiz, [0, 0]);
+
+    // Visitors see that there's a quiz, but no questions.
+    const page = (await guest.get(`/api/courses/${cls.id}`)).json.data;
+    assert.deepEqual([page.quizCount, page.modules[0].quizzes], [1, [{ id: quiz.id, title: 'Check' }]]);
+    assert.equal((await guest.get(`/api/quizzes/${quiz.id}`)).status, 401);
+
+    // Removing the module removes its quiz, and the news about it.
+    const about = async () => (await l.get('/api/notifications')).json.data.filter((n: any) => n.kind === 'quiz').length;
+    await t.patch(`/api/quizzes/${quiz.id}`, { status: 'draft' });
+    await makeModuleQuiz(cls.module);
+    assert.equal(await about(), 1);
+    assert.equal((await t.del(`/api/modules/${cls.module}`)).status, 200);
+    assert.equal(await about(), 0);
+    assert.equal((await t.get(`/api/quizzes/${quiz.id}`)).status, 404);
 });

@@ -9,8 +9,9 @@ import {
 import { filesInClassAssignments } from '../lib/assignments';
 import { lockClass, lockStudent, visibleTo, type CurrentUser, type Tx } from '../lib/class-access';
 import { contains, HttpError, paginate, paginationSchema, parseId, searchSchema } from '../lib/http';
-import { completedLessonCount, filesInClass, nextLessonId, publishedLessonCount } from '../lib/lessons';
+import { completedLessonCount, filesInClass, publishedLessonCount } from '../lib/lessons';
 import { forgetClass } from '../lib/notifications';
+import { completedAt, nextStep, passedQuizCount, requiredQuizCount } from '../lib/progress';
 import { removeStoredFiles, storePublicImage } from '../lib/storage';
 import { readFile, receiveFile } from '../lib/uploads';
 import { requireRole } from '../middleware/auth';
@@ -69,10 +70,13 @@ const selectClasses = (currentUser: CurrentUser) => {
             teacher: { id: user.id, name: user.name, image: user.image },
             studentCount: db.$count(enrollments, eq(enrollments.classId, classes.id)),
             lessonCount: publishedLessonCount(classes.id),
+            quizCount: requiredQuizCount(classes.id),
             ...(currentUser.role === 'student'
                 ? {
                     completedCount: completedLessonCount(classes.id, currentUser.id),
-                    nextLessonId: nextLessonId(classes.id, currentUser.id),
+                    passedQuizCount: passedQuizCount(classes.id, currentUser.id),
+                    nextStep: nextStep(classes.id, currentUser.id),
+                    completedAt: completedAt(classes.id, currentUser.id),
                 }
                 : {}),
         })
@@ -302,6 +306,8 @@ router.get('/:id/students', staff, async (req, res) => {
                 email: user.email,
                 image: user.image,
                 completedCount: completedLessonCount(id, user.id),
+                passedQuizCount: passedQuizCount(id, user.id),
+                completedAt: completedAt(id, user.id),
             })
             .from(enrollments)
             .innerJoin(user, eq(enrollments.studentId, user.id))

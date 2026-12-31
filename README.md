@@ -71,6 +71,18 @@ Everyone signs up as a student. To make the first admin, sign up in the app, the
 
 After that, admins invite people and change roles on the Users page.
 
+## Finishing a course
+
+A learner finishes a course by completing every published lesson and passing every published quiz that
+is inside a module. That's saved once in `course_completions` and never taken back, so lessons added
+later don't undo it.
+
+Quizzes in a module are marked automatically, so they can't have short answers, and they never close or
+run out of attempts. The pass mark is 70% and the wait between attempts 10 minutes, unless changed.
+Learners see which answers were wrong straight away, and the correct ones once they've passed.
+
+`npm run db:demo-quizzes` adds a quiz to each module of the four demo courses. It's safe to run again.
+
 ## API
 
 Errors are always `{ error, message, details? }`.
@@ -92,7 +104,7 @@ Errors are always `{ error, message, details? }`.
 | `GET /api/classes/:id/students` | admin, or the class's teacher |
 | `DELETE /api/classes/:id/students/:studentId` | admin, the class's teacher, or that student |
 | `POST /api/classes/banner` (PNG, JPG or WebP up to 5 MB, returns its `url`) | admin, teacher |
-| `GET /api/classes/:id/content` (modules and lessons) | people in the class; students see published lessons only |
+| `GET /api/classes/:id/content` (modules, lessons and their quizzes) | people in the class; students see published lessons only |
 | `POST /api/classes/:id/modules`, `PATCH` and `DELETE /api/modules/:id` | admin, or the class's teacher |
 | `POST /api/modules/:id/lessons`, `PATCH` and `DELETE /api/lessons/:id` | admin, or the class's teacher |
 | `PUT /api/classes/:id/modules/order`, `PUT /api/modules/:id/lessons/order` with `{ ids }` | admin, or the class's teacher |
@@ -108,6 +120,7 @@ Errors are always `{ error, message, details? }`.
 | `GET /api/submission-files/:id` | that student, and staff once it's handed in |
 | `GET /api/assignments/:id/submissions`, `PATCH /api/assignments/:id/grades/:studentId` | admin, or the class's teacher |
 | `POST /api/classes/:id/quizzes`, `PATCH` and `DELETE /api/quizzes/:id` | admin, or the class's teacher |
+| `POST /api/modules/:id/quizzes` (learners must pass these to finish the course) | admin, or the class's teacher |
 | `GET /api/quizzes/:id` | people in the class; only staff get the questions |
 | `POST /api/quizzes/:id/questions` (and `/order`, `/from-bank`), `PATCH` and `DELETE /api/questions/:id` | admin, or the class's teacher |
 | `GET` and `POST /api/questions`, `POST /api/questions/:id/copy-to-bank` (own question bank) | admin, teacher |
