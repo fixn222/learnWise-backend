@@ -190,8 +190,14 @@ export const submissionFiles = pgTable('submission_files', {
 export const quizzes = pgTable('quizzes', {
     id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
     classId: integer('class_id').notNull().references(() => classes.id, { onDelete: 'cascade' }),
+    // Quizzes in a module have to be passed to finish the course. Others only count for grades.
+    moduleId: integer('module_id').references(() => modules.id, { onDelete: 'cascade' }),
     title: varchar('title', {length: 255}).notNull(),
     instructions: text('instructions').default('').notNull(),
+    // A percentage of the points.
+    passMark: integer('pass_mark').default(70).notNull(),
+    // How long to wait after an attempt before the next one.
+    retryWaitMinutes: integer('retry_wait_minutes').default(0).notNull(),
     // Empty means no limit, for all three of these.
     timeLimitMinutes: integer('time_limit_minutes'),
     maxAttempts: integer('max_attempts').default(1),
@@ -201,6 +207,7 @@ export const quizzes = pgTable('quizzes', {
     ...timestamps
 }, (table) => [
     index('quizzes_class_id_idx').on(table.classId),
+    index('quizzes_module_id_idx').on(table.moduleId),
 ]);
 
 /** A question in a quiz, or in a teacher's question bank. Reusing one makes a copy. */
@@ -249,6 +256,16 @@ export const attemptAnswers = pgTable('attempt_answers', {
 }, (table) => [
     primaryKey({ columns: [table.attemptId, table.questionId] }),
     index('attempt_answers_question_id_idx').on(table.questionId),
+]);
+
+/** One row per learner who finished a course. Kept if the course changes, or if they leave and come back. */
+export const courseCompletions = pgTable('course_completions', {
+    classId: integer('class_id').notNull().references(() => classes.id, { onDelete: 'cascade' }),
+    studentId: text('student_id').notNull().references(() => user.id, { onDelete: 'cascade' }),
+    completedAt: time('completed_at').defaultNow().notNull(),
+}, (table) => [
+    primaryKey({ columns: [table.studentId, table.classId] }),
+    index('course_completions_class_id_idx').on(table.classId),
 ]);
 
 // ---- Communication ----

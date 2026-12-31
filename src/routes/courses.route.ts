@@ -2,10 +2,11 @@ import express from 'express';
 import { and, asc, count, desc, eq, exists, ilike, isNotNull, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../db';
-import { classes, courseLevelEnum, departments, enrollments, lessons, modules, subjects } from '../db/schema';
+import { classes, courseLevelEnum, departments, enrollments, lessons, modules, quizzes, subjects } from '../db/schema';
 import { lockStudent, type CurrentUser } from '../lib/class-access';
 import { contains, HttpError, paginate, paginationSchema, parseId, searchSchema } from '../lib/http';
 import { completedLessonCount, publishedLessonCount } from '../lib/lessons';
+import { completedAt, passedQuizCount, requiredQuizCount } from '../lib/progress';
 import { requireRole } from '../middleware/auth';
 
 // The public side of classes: anyone can look, so req.user may be missing here.
@@ -40,9 +41,12 @@ const selectCourses = (currentUser: CurrentUser | undefined) =>
             estimatedHours: classes.estimatedHours,
             category: { id: departments.id, name: departments.name },
             lessonCount: publishedLessonCount(classes.id),
+            quizCount: requiredQuizCount(classes.id),
             learnerCount: db.$count(enrollments, eq(enrollments.classId, classes.id)),
             enrolled: currentUser ? sql<boolean>`${isEnrolled(currentUser.id)}` : sql<boolean>`false`,
             completedCount: currentUser ? completedLessonCount(classes.id, currentUser.id) : sql<number>`0`.mapWith(Number),
+            passedQuizCount: currentUser ? passedQuizCount(classes.id, currentUser.id) : sql<number>`0`.mapWith(Number),
+            completedAt: currentUser ? completedAt(classes.id, currentUser.id) : sql<null>`null`,
         })
         .from(classes)
         .innerJoin(subjects, eq(classes.subjectId, subjects.id))
@@ -95,28 +99,40 @@ router.get('/categories', async (_req, res) => {
 
 router.get('/:id', async (req, res) => {
     const id = parseId(req.params.id);
-    const [[course], rows] = await Promise.all([
+    const [[course], moduleRows, lessonRows, quizRows] = await Promise.all([
         selectCourses(req.user).where(and(eq(classes.id, id), isPublic)),
-        // Titles only. Opening a lesson needs an account and enrolment.
+        db
+            .select({ id: modules.id, title: modules.title })
+            .from(modules)
+            .where(eq(modules.classId, id))
+            .orderBy(asc(modules.position), asc(modules.id)),
+        // Titles only. Opening a lesson or quiz needs an account and enrolment.
         db
             .select({
-                moduleId: modules.id, moduleTitle: modules.title,
-                id: lessons.id, title: lessons.title, hasVideo: sql<boolean>`${lessons.videoUrl} is not null`,
+                moduleId: lessons.moduleId, id: lessons.id, title: lessons.title,
+                hasVideo: sql<boolean>`${lessons.videoUrl} is not null`,
             })
             .from(lessons)
             .innerJoin(modules, eq(lessons.moduleId, modules.id))
             .where(and(eq(modules.classId, id), eq(lessons.status, 'published')))
-            .orderBy(asc(modules.position), asc(modules.id), asc(lessons.position), asc(lessons.id)),
+            .orderBy(asc(lessons.position), asc(lessons.id)),
+        db
+            .select({ moduleId: quizzes.moduleId, id: quizzes.id, title: quizzes.title })
+            .from(quizzes)
+            .innerJoin(modules, eq(quizzes.moduleId, modules.id))
+            .where(and(eq(modules.classId, id), eq(quizzes.status, 'published')))
+            .orderBy(asc(quizzes.id)),
     ]);
     if (!course) throw new HttpError(404, 'Course not found.');
 
-    const outline = new Map<number, { id: number; title: string; lessons: { id: number; title: string; hasVideo: boolean }[] }>();
-    for (const { moduleId, moduleTitle, ...lesson } of rows) {
-        const module = outline.get(moduleId) ?? { id: moduleId, title: moduleTitle, lessons: [] };
-        module.lessons.push(lesson);
-        outline.set(moduleId, module);
-    }
-    res.json({ data: { ...course, modules: [...outline.values()] } });
+    const outline = moduleRows
+        .map((module) => ({
+            ...module,
+            lessons: lessonRows.filter((row) => row.moduleId === module.id).map(({ moduleId, ...lesson }) => lesson),
+            quizzes: quizRows.filter((row) => row.moduleId === module.id).map(({ moduleId, ...quiz }) => quiz),
+        }))
+        .filter((module) => module.lessons.length > 0 || module.quizzes.length > 0);
+    res.json({ data: { ...course, modules: outline } });
 });
 
 // Safe to send twice. There's no code and no limit on places; leaving is the same as for any class.

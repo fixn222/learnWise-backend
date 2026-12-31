@@ -17,6 +17,20 @@ export const finishedAttempts = () =>
 
 export const isClosed = ({ closesAt }: Pick<Quiz, 'closesAt'>) => closesAt !== null && closesAt <= new Date();
 
+/** Reaching the pass mark is enough, even while short answers still have to be marked. */
+export const isPassed = ({ score, points }: { score: number; points: number }, { passMark }: Pick<Quiz, 'passMark'>) =>
+    score * 100 >= passMark * points;
+
+/** When the next attempt may start, or null if that's now. */
+export const retryAt = (
+    { retryWaitMinutes }: Pick<Quiz, 'retryWaitMinutes'>,
+    attempts: Pick<QuizAttempt, 'submittedAt' | 'deadline'>[]
+) => {
+    const ended = attempts.filter(isFinished).map(({ submittedAt, deadline }) => (submittedAt ?? deadline)!.getTime());
+    const next = Math.max(0, ...ended) + retryWaitMinutes * 60_000;
+    return ended.length > 0 && next > Date.now() ? new Date(next) : null;
+};
+
 /** Correct answers are shown once a quiz closes or, if it never does, when no attempts are left. */
 export const mayShowAnswers = (quiz: Quiz, attemptsUsed: number) =>
     quiz.closesAt ? isClosed(quiz) : quiz.maxAttempts !== null && attemptsUsed >= quiz.maxAttempts;

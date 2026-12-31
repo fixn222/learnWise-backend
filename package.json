@@ -11,6 +11,7 @@
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate",
     "db:seed": "tsx src/scripts/seed.ts",
+    "db:demo-quizzes": "tsx src/scripts/demo-quizzes.ts",
     "user:role": "tsx src/scripts/set-role.ts",
     "typecheck": "tsc --noEmit",
     "email:test": "tsx src/scripts/test-email.ts"

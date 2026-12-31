@@ -50,6 +50,13 @@
       "when": 1798636272364,
       "tag": "0006_open_courses",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1798739870739,
+      "tag": "0007_quizzes_and_completion",
+      "breakpoints": true
     }
   ]
 }

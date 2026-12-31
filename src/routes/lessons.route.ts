@@ -2,13 +2,14 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import { and, asc, eq, max } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../db';
-import { classes, lessonFiles, lessonProgress, lessons, lessonStatusEnum, modules } from '../db/schema';
+import { classes, lessonFiles, lessonProgress, lessons, lessonStatusEnum, modules, quizzes } from '../db/schema';
 import { lockClass, visibleTo } from '../lib/class-access';
 import { MAX_FILE_BYTES } from '../lib/file-types';
 import { HttpError, orderSchema, parseId, requireSameItems } from '../lib/http';
 import { cleanLessonHtml, parseVideoUrl } from '../lib/lesson-content';
 import { filesInLesson, filesInModule, findLesson, lockLesson, lockModule } from '../lib/lessons';
 import { removeNotifications, workChanged } from '../lib/notifications';
+import { completedAt, passedBy, recordCompletion } from '../lib/progress';
 import { removeStoredFiles } from '../lib/storage';
 import { receiveFile, saveUpload, sendFile } from '../lib/uploads';
 import { requireRole } from '../middleware/auth';
@@ -47,7 +48,7 @@ const fileColumns = { id: lessonFiles.id, name: lessonFiles.name, size: lessonFi
 
 // ---- Modules ----
 
-// Everything needed to show a class's lessons. Lesson text is left out to keep it small.
+// Everything needed to show a class's lessons and the quizzes between them. Lesson text is left out to keep it small.
 router.get('/classes/:id/content', async (req, res) => {
     const classId = parseId(req.params.id);
     const currentUser = req.user!;
@@ -58,8 +59,10 @@ router.get('/classes/:id/content', async (req, res) => {
         .from(classes)
         .where(and(eq(classes.id, classId), visibleTo(currentUser)));
     if (!found) throw new HttpError(404, 'Class not found.');
+    // Also notices when the last thing they had left was removed from the course.
+    if (isStudent) await recordCompletion(classId, currentUser.id);
 
-    const [moduleRows, lessonRows, progressRows] = await Promise.all([
+    const [moduleRows, lessonRows, quizRows, progressRows, [completion]] = await Promise.all([
         db
             .select({ id: modules.id, title: modules.title })
             .from(modules)
@@ -71,11 +74,23 @@ router.get('/classes/:id/content', async (req, res) => {
             .innerJoin(modules, eq(lessons.moduleId, modules.id))
             .where(and(eq(modules.classId, classId), isStudent ? eq(lessons.status, 'published') : undefined))
             .orderBy(asc(lessons.position), asc(lessons.id)),
+        db
+            .select({
+                id: quizzes.id, moduleId: quizzes.moduleId, title: quizzes.title, status: quizzes.status,
+                ...(isStudent ? { passed: passedBy(currentUser.id) } : {}),
+            })
+            .from(quizzes)
+            .innerJoin(modules, eq(quizzes.moduleId, modules.id))
+            .where(and(eq(modules.classId, classId), isStudent ? eq(quizzes.status, 'published') : undefined))
+            .orderBy(asc(quizzes.id)),
         isStudent
             ? db
                 .select({ lessonId: lessonProgress.lessonId })
                 .from(lessonProgress)
                 .where(eq(lessonProgress.studentId, currentUser.id))
+            : [],
+        isStudent
+            ? db.select({ at: completedAt(classId, currentUser.id) }).from(classes).where(eq(classes.id, classId))
             : [],
     ]);
 
@@ -86,11 +101,12 @@ router.get('/classes/:id/content', async (req, res) => {
             lessons: lessonRows
                 .filter((lesson) => lesson.moduleId === module.id)
                 .map(({ moduleId, ...lesson }) => (isStudent ? { ...lesson, completed: completed.has(lesson.id) } : lesson)),
+            quizzes: quizRows.filter((quiz) => quiz.moduleId === module.id).map(({ moduleId, ...quiz }) => quiz),
         }))
         // Students don't need to see modules that are still being prepared.
-        .filter((module) => !isStudent || module.lessons.length > 0);
+        .filter((module) => !isStudent || module.lessons.length > 0 || module.quizzes.length > 0);
 
-    res.json({ data: { id: classId, modules: data } });
+    res.json({ data: { id: classId, modules: data, completedAt: completion?.at ?? null } });
 });
 
 router.post('/classes/:id/modules', staff, async (req, res) => {
@@ -146,6 +162,8 @@ router.delete('/modules/:id', staff, async (req, res) => {
         const files = await filesInModule(tx, id);
         const inside = await tx.select({ id: lessons.id }).from(lessons).where(eq(lessons.moduleId, id));
         await removeNotifications(tx, ['lesson'], inside.map((lesson) => lesson.id));
+        const quizzesInside = await tx.select({ id: quizzes.id }).from(quizzes).where(eq(quizzes.moduleId, id));
+        await removeNotifications(tx, ['quiz', 'quiz_due', 'quiz_grade'], quizzesInside.map((quiz) => quiz.id));
         await tx.delete(modules).where(eq(modules.id, id));
         return { data, files };
     });
@@ -245,8 +263,9 @@ router.delete('/lessons/:id', staff, async (req, res) => {
 // ---- Progress ----
 
 router.put('/lessons/:id/completion', student, async (req, res) => {
-    const { lesson } = await findLesson(parseId(req.params.id), req.user!);
+    const { lesson, module } = await findLesson(parseId(req.params.id), req.user!);
     await db.insert(lessonProgress).values({ lessonId: lesson.id, studentId: req.user!.id }).onConflictDoNothing();
+    await recordCompletion(module.classId, req.user!.id);
     res.json({ data: { id: lesson.id, completed: true } });
 });
 
